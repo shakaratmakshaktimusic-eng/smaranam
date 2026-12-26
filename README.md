@@ -1,24 +1,39 @@
-# Krishna Smaranam
+# Smaranam
 
-A lightweight Android focus-session blocker with devotional visual design, app allowlists, website rules and optional YouTube Study Mode.
+Smaranam is a lightweight, privacy-first Android website protection app. It uses local domain lists, deterministic URL rules, DNS-over-TLS upstreams and Accessibility-based browser/Google-app enforcement. It does not use AI, cloud classification, analytics or a remote filtering server.
 
-## Product direction
+## What it does
 
-- Keep the devotional artwork, visual identity, colors and polished transitions.
-- Keep focus sessions, saved schedules, app allowlist profiles, website exceptions and reliable session recovery.
-- Force SafeSearch on in the native Google app and supported browser search engines. Do not apply SafeSearch rules to YouTube.
-- Keep YouTube Study Mode, approved channels and subscription retrieval. YouTube remains unrestricted whenever Study Mode is off.
-- Keep blocking deterministic, understandable, privacy-preserving and lightweight.
-- Remove the Companion/chatbot, agentic OS, voice assistant, memory and behavioral-learning systems.
-- Remove AI-driven visual/semantic scanning, cloud/local AI runtimes and automatic threat research from this app.
-- Remove daily verse retrieval, daily sadhana checklists, devotional feeds/recommendations and daily-offering workflows from the home experience.
-- Keep setup limited to Accessibility Service, Device Administrator and Notification Access. Other Android platform capabilities are used only where technically necessary and should not become extra setup prompts.
-- Preserve the existing application ID and user data compatibility.
+- Forces DNS SafeSearch mappings for Google, Bing, DuckDuckGo, Brave and Ecosia in the DNS path.
+- Blocks adult domains and explicitly prohibited OTT/piracy websites using built-in and periodically updated community lists.
+- Applies custom website blocks and the user's website allowlist locally.
+- Quietly backs out of a blocked page. It does not show a branded blocking screen, overlay, alert or blocked-site notification.
+- Updates community filter feeds daily by default, with weekly and manual options. Cached hash lists continue working offline.
+- Keeps a local Accessibility fallback for supported browser URL bars and the native Google app when the filtered DNS path is degraded.
 
-## Scope boundary
+## Device-wide DNS
 
-Universal on-device AI research belongs in the separate [Smaranam](https://github.com/shakaratmakshaktimusic-droid/Smaranam) project. It is not part of Krishna Smaranam.
+Smaranam offers a user-consented DNS-only Android VPN service. Android displays its VPN indicator and an ongoing notification while the tunnel is active. The tunnel routes DNS traffic through Smaranam; ordinary app traffic is not routed through it.
 
-## Development
+Smaranam tries filtered DNS-over-TLS providers first. If all filtered upstreams fail, it falls back to the physical network's DNS servers so ordinary DNS browsing can continue. In that degraded state, DNS-provider SafeSearch guarantees are lost and the Accessibility fallback blocks supported image-search surfaces.
 
-Build and test with the repository's Android Gradle wrapper and GitHub Actions workflow. Physical-device testing is required for AccessibilityService enforcement, scheduled sessions, reboot recovery, allowlist editing and YouTube Study Mode. The `Publish direct debug APK` workflow also publishes a directly downloadable `.apk` asset under GitHub Releases for this branch; it is a debug-signed test build.
+The tunnel handles UDP DNS over IPv4 and IPv6 and blocks several common browser DNS-over-HTTPS resolver hostnames. It is not a universal firewall: custom or hard-coded DoH endpoints, direct-IP resolvers, DNS-over-TCP and traffic from apps that bypass Android DNS can still evade DNS-only enforcement. The browser/Google-app Accessibility layer is complementary, not a claim of full network coverage.
+
+For reboot persistence, the user can select Smaranam as an Always-on VPN in Android VPN settings. Do not enable Android's lockdown option if preserving normal browsing during filtered-provider outages is more important than fail-closed behavior.
+
+## Setup and access
+
+- Enable Smaranam's Accessibility service to inspect supported browser URL bars and native Google app search surfaces.
+- Start Device-wide DNS protection in Settings and accept Android's VPN consent prompt.
+- Android 13+ requires notification permission for Smaranam to show the ongoing foreground-service notification.
+- The application has no launcher icon. Add the Smaranam tile from Quick Settings edit mode to reopen the Settings page; the deep link `smaranam://settings` is also registered.
+
+## Scope
+
+Smaranam does not block installed apps, manage focus sessions, control YouTube playback, or perform AI-based scanning. The old app-blocking/focus UI and related manifest components are removed from the active app entry point. Website protection remains deterministic and on-device.
+
+## Development and verification
+
+Run `./gradlew :app:testDebugUnitTest` and `./gradlew :app:assembleDebug`. The branch's `Publish direct debug APK` workflow runs tests first, builds the current commit and publishes a standalone debug-signed APK as a GitHub Release asset.
+
+A successful build does not prove device enforcement. The DNS tunnel, Android Always-on VPN behavior, OEM power management and app-specific DoH bypasses require real-device testing.
