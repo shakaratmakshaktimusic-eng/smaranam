@@ -35,6 +35,7 @@ import com.example.domain.YouTubeStudyEngine
 import com.example.domain.YouTubeSubscriptionSyncEngine
 import com.example.protection.web.WebPolicyDecision
 import com.example.protection.web.WebPolicyRequest
+import com.example.protection.dns.DnsOnlyVpnService
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1291,9 +1292,13 @@ class FreedomAccessibilityService : AccessibilityService() {
 
             val appLabel = container.installedAppsProvider.getAppLabel(pkg)
 
+            val dnsVpnActive = DnsOnlyVpnService.isRunning.value
             val emergencyImageSearchBlock =
-                container.protectionModeCoordinator.currentStatus().emergencyModeActive &&
-                    container.fastStore.isBlockImageSearchEmergencyEnabled()
+                container.fastStore.isBlockImageSearchEmergencyEnabled() &&
+                    (
+                        DnsOnlyVpnService.usingIspFallback.value ||
+                            (!dnsVpnActive && container.protectionModeCoordinator.currentStatus().emergencyModeActive)
+                    )
 
             // Forced SafeSearch applies to the native Google app only; YouTube is never
             // treated as a search engine and remains unrestricted unless Study Mode is on.
