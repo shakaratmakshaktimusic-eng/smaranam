@@ -29,6 +29,8 @@ class FreedomSystemReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        // Retained for binary/source compatibility with the unused legacy alarm scheduler.
+        const val ACTION_EVALUATE_SESSIONS = "com.example.freedom.ACTION_EVALUATE_SESSIONS"
         private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
         private const val ACTION_HTC_QUICKBOOT_POWERON = "com.htc.intent.action.QUICKBOOT_POWERON"
     }
