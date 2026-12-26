@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.aicontentguard.qvzmxr"
     minSdk = 24
     targetSdk = 36
-    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 214
-    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.4"
+    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 215
+    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     // Phone releases target ARM devices; omit the large x86_64 runtime payload.

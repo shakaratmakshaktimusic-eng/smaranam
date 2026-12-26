@@ -9,8 +9,11 @@ import com.example.data.repository.FreedomRepository
 import com.example.data.repository.InstalledAppsProvider
 import com.example.data.sync.FilterListSyncEngine
 import com.example.domain.CompactDomainIndex
+import com.example.protection.coordinator.DnsHealthCheckJobService
+import com.example.protection.coordinator.DnsProviderDirectoryJobService
 import com.example.protection.coordinator.FilterListSyncJobService
 import com.example.protection.coordinator.ProtectionModeCoordinator
+import com.example.protection.dns.DnsProviderDirectorySync
 import com.example.protection.dns.DnsResponseCache
 import com.example.protection.dns.DnsUpstreamSelector
 import com.example.protection.dns.DotClient
@@ -49,6 +52,12 @@ class FreedomContainer(app: Application) {
         preferredProviderId = fastStore.getPreferredDnsProviderId()
     )
     val dotHealthMonitor: DotHealthMonitor = DotHealthMonitor(dotClient = DotClient())
+    val dnsProviderDirectorySync: DnsProviderDirectorySync = DnsProviderDirectorySync(
+        context = app,
+        healthMonitor = dotHealthMonitor,
+        selector = dnsUpstreamSelector,
+        responseCache = dnsResponseCache
+    )
     val privateDnsStatusMonitor: PrivateDnsStatusMonitor = PrivateDnsStatusMonitor(
         context = app,
         onNetworkChanged = {
@@ -67,6 +76,27 @@ class FreedomContainer(app: Application) {
         dotHealthMonitor = dotHealthMonitor,
         emergencyFallbackEnabledProvider = { fastStore.isEmergencyDnsFallbackEnabled() }
     )
+    /**
+     * Shared throttle for process startup and JobScheduler. No timers or busy polling:
+     * at most one full DoT probe pass per hour, with Android free to batch the periodic job.
+     */
+    fun runDnsHealthProbeIfDue(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - fastStore.getLastDnsHealthProbeMs() < DNS_HEALTH_INTERVAL_MS) return false
+        protectionModeCoordinator.runHealthProbeCycle()
+        fastStore.setLastDnsHealthProbeMs(now)
+        if (dnsUpstreamSelector.allFilteredProvidersUnreachable()) {
+            // Emergency discovery is separately backoff-limited by DnsProviderDirectorySync.
+            dnsProviderDirectorySync.refreshIfDue(force = true)
+        }
+        protectionModeCoordinator.refreshNow()
+        return true
+    }
+
+    companion object {
+        private const val DNS_HEALTH_INTERVAL_MS = 60L * 60L * 1_000L
+    }
+
     val repository: FreedomRepository = FreedomRepository(
         context = app,
         dao = database.freedomDao(),
@@ -86,7 +116,11 @@ class FreedomApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Apply the last verified endpoint directory before constructing the DNS selector.
+        DnsProviderDirectorySync.restoreCached(this)
         container = FreedomContainer(this)
+        runCatching { DnsProviderDirectoryJobService.schedule(this) }
+        runCatching { DnsHealthCheckJobService.schedule(this) }
         runCatching { container.privateDnsStatusMonitor.start() }
         runCatching { container.protectionModeCoordinator.start() }
         runCatching {
@@ -94,7 +128,10 @@ class FreedomApplication : Application() {
         }
         appScope.launch {
             runCatching { container.repository.initialize() }
-            runCatching { container.protectionModeCoordinator.runHealthProbeCycle() }
+            runCatching { container.runDnsHealthProbeIfDue() }
+            // The Gemini-backed hostname directory is checked at most every 90 days.
+            runCatching { container.dnsProviderDirectorySync.refreshIfDue() }
+            runCatching { container.protectionModeCoordinator.refreshNow() }
         }
     }
 }

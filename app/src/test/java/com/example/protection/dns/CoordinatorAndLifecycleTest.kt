@@ -192,4 +192,42 @@ class CoordinatorAndLifecycleTest {
                 xmlNoComments.contains("<category android:name=\"android.intent.category.DEFAULT\" />")
         )
     }
+
+    @Test
+    fun providerDirectoryMayChangeHostnamesButCannotChangeProviderIdentityOrCapabilities() {
+        val original = DnsProviders.ALL_FILTERED_PROVIDERS.associate { it.id to it.dotHostname }
+        val proposed = mapOf(
+            DnsProviders.CLEANBROWSING_FAMILY_ID to "family-alt.cleanbrowsing.org",
+            DnsProviders.ADGUARD_FAMILY_ID to "family-alt.adguard-dns.com",
+            DnsProviders.CLOUDFLARE_FAMILY_ID to "family-alt.cloudflare-dns.com"
+        )
+        try {
+            assertFalse(
+                DnsProviders.installHostnameOverrides(
+                    proposed + (DnsProviders.ADGUARD_FAMILY_ID to "attacker.example")
+                )
+            )
+            assertTrue(DnsProviders.installHostnameOverrides(proposed))
+            val updated = DnsProviders.ALL_FILTERED_PROVIDERS.associateBy { it.id }
+            assertEquals(proposed[DnsProviders.CLEANBROWSING_FAMILY_ID], updated[DnsProviders.CLEANBROWSING_FAMILY_ID]?.dotHostname)
+            assertEquals(proposed[DnsProviders.ADGUARD_FAMILY_ID], updated[DnsProviders.ADGUARD_FAMILY_ID]?.dotHostname)
+            assertEquals(proposed[DnsProviders.CLOUDFLARE_FAMILY_ID], updated[DnsProviders.CLOUDFLARE_FAMILY_ID]?.dotHostname)
+
+            // Remote metadata cannot downgrade or upgrade the locally defined filtering claims.
+            assertTrue(updated.getValue(DnsProviders.CLEANBROWSING_FAMILY_ID).safeSearchGuaranteed)
+            assertTrue(updated.getValue(DnsProviders.ADGUARD_FAMILY_ID).safeSearchGuaranteed)
+            assertFalse(updated.getValue(DnsProviders.CLOUDFLARE_FAMILY_ID).safeSearchGuaranteed)
+            assertEquals(
+                original.keys,
+                updated.keys
+            )
+
+            val selector = DnsUpstreamSelector()
+            selector.updateProviders(updated.values.toList())
+            assertEquals(proposed[DnsProviders.CLEANBROWSING_FAMILY_ID],
+                selector.providers.first { it.id == DnsProviders.CLEANBROWSING_FAMILY_ID }.dotHostname)
+        } finally {
+            assertTrue(DnsProviders.installHostnameOverrides(original))
+        }
+    }
 }

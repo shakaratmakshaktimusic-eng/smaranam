@@ -31,7 +31,6 @@ class FilterListSyncJobService : JobService() {
                 if (freq != FilterUpdateFrequency.MANUAL) {
                     app.container.filterSyncEngine.syncIfDue()
                 }
-                runCatching { app.container.protectionModeCoordinator.runHealthProbeCycle() }
             } catch (_: Throwable) {
                 shouldReschedule = true
             } finally {
@@ -71,6 +70,7 @@ class FilterListSyncJobService : JobService() {
                 val component = ComponentName(context, FilterListSyncJobService::class.java)
                 val info = JobInfo.Builder(JOB_ID, component)
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setRequiresBatteryNotLow(true)
                     .setPersisted(true)
                     .setPeriodic(intervalMs, FLEX_INTERVAL_MS)
                     .build()

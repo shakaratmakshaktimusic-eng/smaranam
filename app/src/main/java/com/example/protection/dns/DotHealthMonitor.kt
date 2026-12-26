@@ -10,9 +10,12 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class DotHealthMonitor(
     private val dotClient: DotClient = DotClient(),
-    private val providers: List<DnsProviderSpec> = DnsProviders.ALL_FILTERED_PROVIDERS,
+    providers: List<DnsProviderSpec> = DnsProviders.ALL_FILTERED_PROVIDERS,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
+    @Volatile
+    private var providers: List<DnsProviderSpec> = providers.toList()
+
     private val _lastProbesFlow = MutableStateFlow<Map<String, DotProbeResult>>(emptyMap())
     val lastProbesFlow: StateFlow<Map<String, DotProbeResult>> = _lastProbesFlow.asStateFlow()
 
@@ -20,6 +23,16 @@ class DotHealthMonitor(
         providers.associate { it.id to DnsHealthState.HEALTHY }
     )
     val healthFlow: StateFlow<Map<String, DnsHealthState>> = _healthFlow.asStateFlow()
+
+    @Synchronized
+    fun updateProviders(updated: List<DnsProviderSpec>) {
+        require(updated.map { it.id }.toSet() == providers.map { it.id }.toSet()) {
+            "Provider directory may not add, remove, or rename provider identities"
+        }
+        providers = updated.toList()
+        _healthFlow.value = providers.associate { it.id to DnsHealthState.HEALTHY }
+        _lastProbesFlow.value = emptyMap()
+    }
 
     fun probeProvider(provider: DnsProviderSpec, overrideHost: String? = null): DotProbeResult {
         val checkedAt = clockMs()

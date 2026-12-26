@@ -11,7 +11,7 @@ package com.example.protection.dns
  * - Requires consecutive healthy probes (recoverySuccessThreshold = 2) before restoring preferred provider.
  */
 class DnsUpstreamSelector(
-    val providers: List<DnsProviderSpec> = DnsProviders.ALL_FILTERED_PROVIDERS,
+    providers: List<DnsProviderSpec> = DnsProviders.ALL_FILTERED_PROVIDERS,
     private val preferredProviderId: String = DnsProviders.CLEANBROWSING_FAMILY_ID,
     private val slowThresholdMs: Long = DEFAULT_SLOW_THRESHOLD_MS,
     private val failureThreshold: Int = DEFAULT_FAILURE_THRESHOLD,
@@ -20,6 +20,10 @@ class DnsUpstreamSelector(
     private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
+    @Volatile
+    var providers: List<DnsProviderSpec> = providers.toList()
+        private set
+
     private data class ProviderRuntimeState(
         var health: DnsHealthState = DnsHealthState.HEALTHY,
         var consecutiveFailures: Int = 0,
@@ -43,6 +47,19 @@ class DnsUpstreamSelector(
 
     @Volatile
     private var currentPreferredId: String = activeProviderId
+
+    @Synchronized
+    fun updateProviders(updated: List<DnsProviderSpec>) {
+        require(updated.map { it.id }.toSet() == providers.map { it.id }.toSet()) {
+            "Provider directory may not add, remove, or rename provider identities"
+        }
+        providers = updated.toList()
+        states.clear()
+        for (provider in providers) states[provider.id] = ProviderRuntimeState()
+        activeProviderId = providers.firstOrNull { it.id == currentPreferredId }?.id
+            ?: providers.firstOrNull()?.id
+            ?: DnsProviders.EMERGENCY_ISP_ID
+    }
 
     @Synchronized
     fun setPreferredProvider(providerId: String) {

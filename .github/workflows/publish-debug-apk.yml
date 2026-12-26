@@ -1,9 +1,6 @@
 name: Publish direct debug APK
 
 on:
-  push:
-    branches:
-      - feat/website-protection-safesearch
   workflow_dispatch:
     inputs:
       source_ref:

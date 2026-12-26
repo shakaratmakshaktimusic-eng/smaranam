@@ -92,6 +92,16 @@
         </service>
 
         <service
+            android:name=".protection.coordinator.DnsHealthCheckJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
+            android:name=".protection.coordinator.DnsProviderDirectoryJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
             android:name=".protection.coordinator.FilterListSyncJobService"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />

@@ -201,6 +201,13 @@ class FastBlockStateStore(context: Context) {
         prefs.edit().putLong(KEY_LAST_FILTER_SYNC_MS, timestampMs).apply()
     }
 
+    /** Last completed DoT health cycle; shared by startup and the hourly JobScheduler job. */
+    fun getLastDnsHealthProbeMs(): Long = prefs.getLong(KEY_LAST_DNS_HEALTH_PROBE_MS, 0L)
+
+    fun setLastDnsHealthProbeMs(timestampMs: Long) {
+        prefs.edit().putLong(KEY_LAST_DNS_HEALTH_PROBE_MS, timestampMs.coerceAtLeast(0L)).apply()
+    }
+
     // --- Always-On Content Protection Config & Fast Channel Allowlist Snapshot (<1ms reads) ---
     @Volatile
     private var cachedContentProtectionConfig: com.example.domain.ContentProtectionConfig? = null
@@ -375,6 +382,7 @@ class FastBlockStateStore(context: Context) {
         private const val KEY_HIDE_NOTIFS_ENABLED = "hide_notifs_enabled"
         private const val KEY_FILTER_UPDATE_FREQ = "filter_update_freq"
         private const val KEY_LAST_FILTER_SYNC_MS = "last_filter_sync_ms"
+        private const val KEY_LAST_DNS_HEALTH_PROBE_MS = "last_dns_health_probe_ms"
 
         // Content Protection Keys
         private const val KEY_YT_STUDY_MODE = "cp_yt_study_mode"
