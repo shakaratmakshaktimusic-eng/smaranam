@@ -164,7 +164,14 @@ class CoordinatorAndLifecycleTest {
         val xmlNoComments = xml.replace(Regex("<!--[\\s\\S]*?-->"), "")
 
         assertFalse("SYSTEM_ALERT_WINDOW must be removed", xmlNoComments.contains("SYSTEM_ALERT_WINDOW"))
-        assertFalse("BIND_VPN_SERVICE is forbidden", xmlNoComments.contains("BIND_VPN_SERVICE"))
+        assertFalse(
+            "BIND_VPN_SERVICE must not be requested as a runtime permission",
+            xmlNoComments.contains("<uses-permission android:name=\"android.permission.BIND_VPN_SERVICE\"")
+        )
+        assertTrue(
+            "The VPN service must be protected by Android's binding permission",
+            xmlNoComments.contains("android:permission=\"android.permission.BIND_VPN_SERVICE\"")
+        )
         assertFalse("WRITE_SECURE_SETTINGS is forbidden", xmlNoComments.contains("WRITE_SECURE_SETTINGS"))
         assertFalse("QUERY_ALL_PACKAGES is forbidden", xmlNoComments.contains("QUERY_ALL_PACKAGES"))
 
@@ -172,5 +179,7 @@ class CoordinatorAndLifecycleTest {
         assertTrue(xmlNoComments.contains(".protection.coordinator.FilterListSyncJobService"))
         assertTrue(xmlNoComments.contains("android.permission.BIND_JOB_SERVICE"))
         assertTrue(xmlNoComments.contains(".blocker.FreedomAccessibilityService"))
+        assertTrue(xmlNoComments.contains(".protection.dns.DnsOnlyVpnService"))
+        assertTrue(xmlNoComments.contains(".ui.SmaranamSettingsTileService"))
     }
 }
