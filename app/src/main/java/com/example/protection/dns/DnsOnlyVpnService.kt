@@ -127,6 +127,7 @@ class DnsOnlyVpnService : VpnService() {
         output = FileOutputStream(established.fileDescriptor)
         active.set(true)
         _isRunning.value = true
+        _usingIspFallback.value = false
 
         val descriptor = established
         readerThread = Thread({
@@ -176,13 +177,19 @@ class DnsOnlyVpnService : VpnService() {
         val filteredResponse = bridge.processQuery(queryBytes)
         val decoded = runCatching { DnsMessageCodec.decodeMessage(filteredResponse) }.getOrNull()
         if (decoded?.isResponse == true && decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL) {
+            _usingIspFallback.value = false
             return filteredResponse
         }
 
         // Do not bypass filtering for a transient failure. Physical network DNS is used only
         // after every filtered provider has remained unreachable for the complete grace period.
-        if (upstreamSelector?.isEmergencyIspFallbackReady() != true) return filteredResponse
-        return queryPhysicalDns(queryBytes) ?: filteredResponse
+        if (upstreamSelector?.isEmergencyIspFallbackReady() != true) {
+            _usingIspFallback.value = false
+            return filteredResponse
+        }
+        val ispResponse = queryPhysicalDns(queryBytes)
+        _usingIspFallback.value = ispResponse != null
+        return ispResponse ?: filteredResponse
     }
 
     private fun queryPhysicalDns(queryBytes: ByteArray): ByteArray? {
@@ -456,6 +463,7 @@ class DnsOnlyVpnService : VpnService() {
     override fun onDestroy() {
         active.set(false)
         _isRunning.value = false
+        _usingIspFallback.value = false
         runCatching { tunnel?.close() }
         tunnel = null
         synchronized(writeLock) {
@@ -493,6 +501,10 @@ class DnsOnlyVpnService : VpnService() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        // Internal signal for Accessibility enforcement only; it is not exposed in app UI.
+        private val _usingIspFallback = MutableStateFlow(false)
+        internal val usingIspFallback: StateFlow<Boolean> = _usingIspFallback.asStateFlow()
 
         private val KNOWN_DNS_IPV4 = listOf(
             "8.8.8.8", "8.8.4.4",
