@@ -1,0 +1,1 @@
+This branch stores the Smaranam DNS provider directory. The GitHub Actions Gemini discovery workflow refreshes dns-providers.json after this bootstrap commit.
