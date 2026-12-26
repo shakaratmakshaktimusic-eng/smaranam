@@ -1,0 +1,62 @@
+name: Refresh DNS provider directory with Gemini
+
+on:
+  schedule:
+    # Quarterly discovery. The Android app independently checks for the signed-off
+    # directory at its own 90-day interval; this workflow updates the shared directory.
+    - cron: "23 3 1 */3 *"
+  workflow_dispatch:
+  push:
+    branches:
+      - dns-provider-directory
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gemini-dns-directory
+  cancel-in-progress: false
+
+jobs:
+  discover-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out discovery code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check discovery script syntax
+        run: python -m py_compile scripts/refresh_dns_provider_directory.py
+
+      - name: Ask Gemini to discover current official DoT endpoints
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          python scripts/refresh_dns_provider_directory.py \
+            --output "${RUNNER_TEMP}/dns-providers.json"
+
+      - name: Publish verified directory to its stable branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin dns-provider-directory
+          git switch --force-create dns-provider-directory origin/dns-provider-directory
+          install -m 0644 "${RUNNER_TEMP}/dns-providers.json" dns-providers.json
+          git diff --check
+          if git diff --quiet -- dns-providers.json; then
+            echo "The verified DNS directory has not changed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          MODEL="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "${RUNNER_TEMP}/dns-providers.json")"
+          git add dns-providers.json
+          git commit -m "dns: refresh provider endpoints via ${MODEL}"
+          git push origin HEAD:dns-provider-directory
