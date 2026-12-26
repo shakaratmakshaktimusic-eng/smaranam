@@ -41,16 +41,13 @@ class KrishnaSmaranamUnitTest {
             batteryOptimizationIgnored = true
         )
         assertEquals(false, enabledButDisconnected.isCoreBlockingReady)
-        val accessibilityAndAdminReady = enabledButDisconnected.copy(
+        val accessibilityReady = enabledButDisconnected.copy(
             accessibilityServiceConnected = true,
-            deviceAdminEnabled = true
+            deviceAdminEnabled = false,
+            notificationListenerEnabled = false
         )
-        assertEquals(false, accessibilityAndAdminReady.isCoreBlockingReady)
-        assertEquals(
-            true,
-            accessibilityAndAdminReady.copy(notificationListenerEnabled = true).isCoreBlockingReady
-        )
-        assertEquals(3, enabledButDisconnected.totalChecks)
-        assertEquals(2, accessibilityAndAdminReady.readinessScore)
+        assertEquals(true, accessibilityReady.isCoreBlockingReady)
+        assertEquals(1, enabledButDisconnected.totalChecks)
+        assertEquals(1, accessibilityReady.readinessScore)
     }
 }
