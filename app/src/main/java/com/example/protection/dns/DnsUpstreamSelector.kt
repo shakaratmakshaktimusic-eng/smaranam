@@ -99,16 +99,11 @@ class DnsUpstreamSelector(
         } else {
             when (state.health) {
                 DnsHealthState.UNREACHABLE -> {
-                    // One valid DNS answer proves the upstream is no longer continuously down.
-                    // Keep it DEGRADED until the recovery threshold is met, but cancel failover
-                    // backoff and the all-providers-unavailable grace timer immediately.
-                    state.health = if (state.consecutiveSuccesses >= recoverySuccessThreshold) {
-                        DnsHealthState.HEALTHY
-                    } else {
-                        DnsHealthState.DEGRADED
+                    if (state.consecutiveSuccesses >= recoverySuccessThreshold) {
+                        state.health = DnsHealthState.HEALTHY
+                        state.backoffMs = 0L
+                        state.retryAfterMs = 0L
                     }
-                    state.backoffMs = 0L
-                    state.retryAfterMs = 0L
                 }
                 DnsHealthState.DEGRADED -> {
                     if (state.consecutiveSuccesses >= recoverySuccessThreshold) {
@@ -271,13 +266,8 @@ class DnsUpstreamSelector(
             return
         }
 
-        // All filtered providers are UNREACHABLE. Keep the filtered selection during the
-        // 30-second grace period; choose the emergency ISP resolver only after it expires.
-        val unavailableSince = allFilteredUnavailableSinceMs
-        val graceElapsed = unavailableSince != null &&
-            now >= unavailableSince &&
-            now - unavailableSince >= EMERGENCY_ISP_FALLBACK_GRACE_MS
-        activeProviderId = if (graceElapsed) DnsProviders.EMERGENCY_ISP_ID else currentPreferredId
+        // All filtered providers are UNREACHABLE -> emergency ISP DNS.
+        activeProviderId = DnsProviders.EMERGENCY_ISP_ID
     }
 
     companion object {

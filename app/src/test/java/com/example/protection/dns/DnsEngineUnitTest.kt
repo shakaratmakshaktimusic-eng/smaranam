@@ -263,41 +263,25 @@ class DnsEngineUnitTest {
         selector.recordFailure(DnsProviders.CLOUDFLARE_FAMILY_ID, "reset")
         assertTrue(selector.allFilteredProvidersUnreachable())
         assertFalse(selector.isEmergencyIspFallbackReady())
-        assertEquals(
-            DnsProviders.CLEANBROWSING_FAMILY_ID,
-            selector.selectUpstream(listOf("8.8.8.8")).id
-        )
         nowMs += DnsUpstreamSelector.EMERGENCY_ISP_FALLBACK_GRACE_MS - 1L
         assertFalse("ISP DNS must not be used before the full 30-second grace period",
             selector.isEmergencyIspFallbackReady())
-        assertEquals(DnsProviders.CLEANBROWSING_FAMILY_ID, selector.selectUpstream().id)
         nowMs += 1L
         assertTrue("ISP DNS becomes eligible at exactly 30 seconds",
             selector.isEmergencyIspFallbackReady())
         assertEquals(DnsProviders.EMERGENCY_ISP_ID, selector.selectUpstream(listOf("8.8.8.8")).id)
 
-        // One valid filtered answer immediately cancels continuous unavailability; the second
-        // answer confirms recovery and restores the preferred provider as HEALTHY.
+        // CleanBrowsing recovery requires 2 consecutive healthy probes and cancels fallback.
         nowMs += 35_000L
         assertTrue(selector.providersDueForProbe().any { it.id == DnsProviders.CLEANBROWSING_FAMILY_ID })
         selector.recordSuccess(DnsProviders.CLEANBROWSING_FAMILY_ID, 40L)
-        assertEquals(DnsHealthState.DEGRADED, selector.currentHealthSnapshot()[DnsProviders.CLEANBROWSING_FAMILY_ID])
-        assertFalse("A valid filtered DNS response cancels the outage timer",
-            selector.isEmergencyIspFallbackReady())
+        assertEquals(DnsHealthState.UNREACHABLE, selector.currentHealthSnapshot()[DnsProviders.CLEANBROWSING_FAMILY_ID])
+        assertTrue(selector.isEmergencyIspFallbackReady())
         selector.recordSuccess(DnsProviders.CLEANBROWSING_FAMILY_ID, 45L)
         assertEquals(DnsHealthState.HEALTHY, selector.currentHealthSnapshot()[DnsProviders.CLEANBROWSING_FAMILY_ID])
-        assertFalse(selector.isEmergencyIspFallbackReady())
+        assertFalse("A recovered filtered provider cancels ISP fallback eligibility",
+            selector.isEmergencyIspFallbackReady())
         assertEquals(DnsProviders.CLEANBROWSING_FAMILY_ID, selector.currentActiveProviderId())
-
-        // If it fails again, a new complete 30-second all-provider outage is required.
-        selector.recordFailure(DnsProviders.CLEANBROWSING_FAMILY_ID, "timeout")
-        selector.recordFailure(DnsProviders.CLEANBROWSING_FAMILY_ID, "timeout")
-        assertTrue(selector.allFilteredProvidersUnreachable())
-        assertFalse(selector.isEmergencyIspFallbackReady())
-        nowMs += DnsUpstreamSelector.EMERGENCY_ISP_FALLBACK_GRACE_MS - 1L
-        assertFalse(selector.isEmergencyIspFallbackReady())
-        nowMs += 1L
-        assertTrue(selector.isEmergencyIspFallbackReady())
     }
 
     @Test

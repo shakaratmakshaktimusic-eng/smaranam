@@ -194,7 +194,6 @@ class CoordinatorAndLifecycleTest {
     }
 
     @Test
-    @Test
     fun filteredProviderHostnames_areFixedInTheAppAndKeepTheirCapabilities() {
         assertEquals("family-filter-dns.cleanbrowsing.org", DnsProviders.CLEANBROWSING_FAMILY.dotHostname)
         assertEquals("family.adguard-dns.com", DnsProviders.ADGUARD_FAMILY.dotHostname)
