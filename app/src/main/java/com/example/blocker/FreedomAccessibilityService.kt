@@ -467,22 +467,20 @@ class FreedomAccessibilityService : AccessibilityService() {
     ) {
         val container = (applicationContext as? FreedomApplication)?.container ?: return
         val snapshot = container.fastStore.readSnapshot()
-        val contentConfig = container.fastStore.readContentProtectionConfig()
+        val contentConfig = container.fastStore.readContentProtectionConfig().copy(
+            youtubeStudyModeEnabled = false,
+            youtubeAllowShortsFromApproved = false,
+            youtubeAllowLiveFromApproved = true,
+            youtubeAutoSyncSubscriptionsEnabled = false,
+            youtubeDataApiKey = ""
+        )
         val nowWall = System.currentTimeMillis()
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        val isSessionActive = snapshot.isStillActive(nowWall, nowElapsed)
-        val isStrictActive = isSessionActive && snapshot.strictMode
-
-        // O(1) self-healing schedule wakeup: if a recurring/later schedule start or end
-        // timestamp has arrived (even when AlarmManager was throttled by OEM/Doze or exact
-        // alarms are off), trigger background reconciliation immediately without app open.
-        val nextTransitionWallMs = container.fastStore.getNextScheduleTransitionWallMs()
-        if ((nextTransitionWallMs > 0L && nowWall >= nextTransitionWallMs) ||
-            (snapshot.isActive && !isSessionActive)
-        ) {
-            requestScheduleReconciliation(force = false)
-        }
+        // This build is website protection only. Persisted focus sessions from older builds
+        // are intentionally ignored so app blocking cannot continue after the feature removal.
+        val isSessionActive = false
+        val isStrictActive = false
 
         val (screenWidth, screenHeight) = getActualDisplayDimensions()
 
@@ -936,15 +934,8 @@ class FreedomAccessibilityService : AccessibilityService() {
         val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
         lastLoadedBrowserHosts.remove(blockedPackage)
 
-        overlayManager.showTransitionCover(
-            title = "Site Paused",
-            subtitle = reason,
-            durationMs = 340L
-        )
-        performGlobalAction(GLOBAL_ACTION_HOME)
-        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
-        pauseEvictedMediaAudio()
-        scheduleBackgroundProcessKill(blockedPackage)
+        // Quietly return to the previous page; never show a branded block screen or alert.
+        performGlobalAction(GLOBAL_ACTION_BACK)
 
         mainHandler.postDelayed({
             val freshSnap = container.fastStore.readSnapshot()
@@ -988,13 +979,6 @@ class FreedomAccessibilityService : AccessibilityService() {
             }
         }, 280L)
 
-        showThrottledBlockedAlert(blockedPackage, notificationText)
-        recordThrottledBlockEvent(
-            sessionId = snapshot.sessionId,
-            blockedPackage = blockedPackage,
-            appLabel = appLabel,
-            reason = reason
-        )
     }
 
     /**
@@ -1377,18 +1361,8 @@ class FreedomAccessibilityService : AccessibilityService() {
             //    Strictly preserves all YouTube clients (Official, Morphe, ReVanced,
             //    NewPipe, LibreTube) for legitimate study & Bhagavatam content.
             // -----------------------------------------------------------------
-            val nativeOttDecision = ProhibitedOttAndPiracyPolicy.evaluateNativePackage(pkg, appLabel)
-            if (nativeOttDecision.shouldBlock) {
-                enforceContentProtectionEviction(
-                    blockedPackage = pkg,
-                    navigateHome = nativeOttDecision.navigateHome,
-                    reason = nativeOttDecision.reason,
-                    notificationText = nativeOttDecision.notificationText,
-                    sessionId = sessionId,
-                    isNativeThirdPartyApp = true
-                )
-                return
-            }
+            // Native OTT app eviction was removed. Website/domain OTT and piracy rules
+            // remain enforced by WebPolicyEngine below.
 
             // -----------------------------------------------------------------
             // A. Multi-Client YouTube Study Mode, only when the user explicitly enables it.
@@ -1753,7 +1727,7 @@ class FreedomAccessibilityService : AccessibilityService() {
                             emergencyImageSearchBlock = emergencyImageSearchBlock,
                             allowedWebPatterns = allowedWebPatterns,
                             customBlockedDomains = customBlocked,
-                            alwaysOnCategories = setOf(WebsiteCategory.ADULT)
+                            alwaysOnCategories = setOf(WebsiteCategory.ADULT, WebsiteCategory.TV_VIDEO)
                         )
                     )
                     when (webDecision) {
@@ -2285,38 +2259,14 @@ class FreedomAccessibilityService : AccessibilityService() {
             return
         }
 
-        val container = (applicationContext as? FreedomApplication)?.container ?: return
-        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
         lastLoadedBrowserHosts.remove(blockedPackage)
-
-        overlayManager.showTransitionCover(
-            title = "$appLabel Paused",
-            subtitle = reason,
-            durationMs = 340L
-        )
-        if (navigateHome) {
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
-            pauseEvictedMediaAudio()
-            scheduleBackgroundProcessKill(blockedPackage)
-        } else {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            if (isNativeThirdPartyApp) {
-                FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
-            }
-        }
+        // No overlay, block page, notification, media interception, or process killing.
+        // Back returns from the rejected page/search result without interrupting other apps.
+        val wentBack = performGlobalAction(GLOBAL_ACTION_BACK)
+        if (!wentBack && navigateHome) performGlobalAction(GLOBAL_ACTION_HOME)
 
         mainHandler.removeCallbacks(evictionFollowUpRecheckRunnable)
         mainHandler.postDelayed(evictionFollowUpRecheckRunnable, 280L)
-
-        showThrottledBlockedAlert(blockedPackage, notificationText)
-
-        recordThrottledBlockEvent(
-            sessionId = sessionId,
-            blockedPackage = blockedPackage,
-            appLabel = appLabel,
-            reason = reason
-        )
     }
 
     /**
