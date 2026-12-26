@@ -1,0 +1,165 @@
+package com.example.protection.dns
+
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Isolated Phase 2 Proof-of-Concept framed DNS bridge server.
+ *
+ * IMPORTANT:
+ * - Defaults to `127.0.0.1:0` (ephemeral unprivileged port) for JVM unit tests and PoC demos.
+ * - NEVER auto-started on TCP port 853 inside the Android app: stock unmodified Android blocks
+ *   unprivileged apps from binding port 853 (`EACCES`), rejects non-system CAs in `DnsTlsSocket.cpp`,
+ *   and fails closed in Private DNS Strict Mode on process kill/Doze.
+ * - See `docs/PHASE2_LOCAL_DNS_FEASIBILITY.md` for full evidence.
+ */
+class LocalDotBridgeServer(
+    private val bindHost: String = "127.0.0.1",
+    private val bindPort: Int = 0,
+    private val selector: DnsUpstreamSelector = DnsUpstreamSelector(),
+    private val dotClient: DotClient = DotClient(),
+    private val cache: DnsResponseCache = DnsResponseCache(),
+    private val rewriter: DnsSafeSearchRewriter = DnsSafeSearchRewriter(),
+    private val maxConcurrentClients: Int = 8,
+    private val clientSocketTimeoutMs: Int = 3_000,
+    private val serverSocketFactory: (host: String, port: Int) -> ServerSocket = { host, port ->
+        ServerSocket(port, 16, InetAddress.getByName(host))
+    },
+    private val upstreamPortOverride: (DnsProviderSpec) -> Int = { DotClient.DEFAULT_DOT_PORT }
+) : Closeable {
+
+    private val running = AtomicBoolean(false)
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var acceptThread: Thread? = null
+    @Volatile
+    private var workerPool: ExecutorService? = null
+
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: -1
+
+    fun start(): Int {
+        check(running.compareAndSet(false, true)) { "LocalDotBridgeServer is already running" }
+        val socket = serverSocketFactory(bindHost, bindPort)
+        serverSocket = socket
+        val pool = Executors.newFixedThreadPool(maxConcurrentClients.coerceAtLeast(1))
+        workerPool = pool
+
+        val thread = Thread({
+            while (running.get()) {
+                val client = try {
+                    socket.accept()
+                } catch (_: Throwable) {
+                    if (!running.get()) break
+                    continue
+                }
+                try {
+                    pool.execute { handleClient(client) }
+                } catch (_: Throwable) {
+                    runCatching { client.close() }
+                }
+            }
+        }, "LocalDotBridgeAccept").apply {
+            isDaemon = true
+            start()
+        }
+        acceptThread = thread
+        return socket.localPort
+    }
+
+    /**
+     * Handles a single framed DNS query message through:
+     * 1. Upstream-independent SafeSearch rewriter
+     * 2. Fresh cache lookup
+     * 3. Failover across [selector] candidate providers via [dotClient]
+     * 4. RFC 8767 serve-stale fallback or SERVFAIL
+     */
+    fun processQuery(queryBytes: ByteArray): ByteArray {
+        val query = DnsMessageCodec.decodeMessage(queryBytes)
+        val question = query.questions.firstOrNull()
+            ?: return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_FORMERR)
+
+        // 1. Upstream-independent SafeSearch rewrite
+        rewriter.maybeSynthesizeResponse(query)?.let { return it }
+
+        // 2. Fresh cache hit for currently active provider
+        val activeId = selector.currentActiveProviderId()
+        cache.getFresh(question, activeId, query.id)?.let { return it }
+
+        // 3. Query filtered providers in selector priority order
+        val candidates = selector.candidateOrder()
+        for (provider in candidates) {
+            try {
+                val upstreamPort = upstreamPortOverride(provider)
+                val exchange = dotClient.sendQuery(
+                    provider = provider,
+                    queryPacket = queryBytes,
+                    overrideHost = if (provider.dotHostname.isNotBlank()) provider.dotHostname else null,
+                    overridePort = upstreamPort
+                )
+                val decoded = exchange.decoded
+                if (decoded.isResponse && decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL) {
+                    selector.recordSuccess(provider.id, exchange.rttMs)
+                    cache.put(question, provider.id, exchange.responseBytes, decoded)
+                    return DnsMessageCodec.rewriteId(exchange.responseBytes, query.id)
+                }
+                selector.recordFailure(provider.id, "rcode=${decoded.rcode}")
+            } catch (t: Throwable) {
+                selector.recordFailure(provider.id, "${t::class.java.simpleName}: ${t.message}")
+            }
+        }
+
+        // 4. Serve-stale fallback (RFC 8767) from preferred/any filtered provider
+        for (provider in selector.providers) {
+            cache.getStale(question, provider.id, query.id)?.let { return it.responseBytes }
+        }
+        return DnsMessageCodec.synthesizeServFail(query)
+    }
+
+    private fun handleClient(client: Socket) {
+        client.use { sock ->
+            runCatching {
+                sock.soTimeout = clientSocketTimeoutMs
+                val input = sock.getInputStream()
+                val output = sock.getOutputStream()
+                var handled = 0
+                while (running.get() && handled < MAX_QUERIES_PER_CONNECTION) {
+                    val queryBytes = try {
+                        DnsMessageCodec.readFramedMessage(input)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    val responseBytes = try {
+                        processQuery(queryBytes)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    DnsMessageCodec.writeFramedMessage(output, responseBytes)
+                    handled++
+                }
+            }
+        }
+    }
+
+    override fun close() {
+        if (!running.compareAndSet(true, false)) return
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        workerPool?.shutdownNow()
+        runCatching { workerPool?.awaitTermination(2, TimeUnit.SECONDS) }
+        workerPool = null
+        runCatching { acceptThread?.join(1_000) }
+        acceptThread = null
+    }
+
+    companion object {
+        private const val MAX_QUERIES_PER_CONNECTION = 16
+    }
+}

@@ -248,6 +248,8 @@ private fun FreedomAppRoot(viewModel: FreedomViewModel) {
                                 permissionChecker = viewModel.permissionChecker,
                                 onSetThemeMode = { viewModel.setThemeMode(it) },
                                 onSetLockedModeDefault = { viewModel.setLockedModeDefault(it) },
+                                onRunDotDiagnostic = { viewModel.runDotDiagnostic() },
+                                onRefreshDnsStatus = { viewModel.refreshDnsStatus() },
                             )
                         }
                     }

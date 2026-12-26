@@ -19,10 +19,6 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Optional overlay fallback & BAL exemption (TYPE_ACCESSIBILITY_OVERLAY is primary) -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-
-
     <!-- Package visibility without QUERY_ALL_PACKAGES: discover launchable apps, launcher, dialer, browsers & IMEs -->
     <queries>
         <intent>
@@ -113,6 +109,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Monitors active focus sessions, displays live countdown notification, manages DND state, enforces multi-window/PiP blocking, and relocks expired Settings windows." />
         </service>
+
+        <service
+            android:name=".protection.coordinator.FilterListSyncJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <receiver
             android:name=".blocker.FreedomSystemReceiver"

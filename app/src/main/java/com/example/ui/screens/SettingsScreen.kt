@@ -42,11 +42,15 @@ fun SettingsScreen(
     permissionChecker: PermissionStatusChecker,
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetLockedModeDefault: (Boolean) -> Unit,
+    onRunDotDiagnostic: () -> Unit = {},
+    onRefreshDnsStatus: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val g = FreedomGlass.colors
     val context = LocalContext.current
     val permissions = uiState.permissions
+    val dnsStatus = uiState.dnsStatus
+    val diagnostic = uiState.lastDotDiagnostic
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -63,6 +67,157 @@ fun SettingsScreen(
                 minHeight = 132.dp,
                 badgeText = if (permissions?.isCoreBlockingReady == true) "Protection ready" else "Setup needed"
             )
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Website & SafeSearch DNS",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = g.textPrimary
+                )
+                GlassCard(contentPadding = PaddingValues(18.dp)) {
+                    val layerLabel = when (dnsStatus?.effectiveLayer) {
+                        com.example.protection.dns.DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED ->
+                            "Network Private DNS"
+                        com.example.protection.dns.DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK ->
+                            "Accessibility Emergency Fallback"
+                        com.example.protection.dns.DnsEnforcementLayer.LOCAL_DOT_BRIDGE_POC ->
+                            "Local DoT Bridge (PoC)"
+                        else -> "Checking..."
+                    }
+                    val layerColor = when (dnsStatus?.effectiveLayer) {
+                        com.example.protection.dns.DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED ->
+                            g.shieldActive
+                        com.example.protection.dns.DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK ->
+                            g.lockedAmber
+                        else -> g.textSecondary
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = layerLabel,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = layerColor
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = dnsStatus?.statusSummary ?: "Checking Private DNS configuration...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = g.textSecondary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    GlassDivider()
+                    Spacer(Modifier.height(10.dp))
+                    val modeText = when {
+                        dnsStatus?.privateDnsActive == true && !dnsStatus.privateDnsHostname.isNullOrBlank() ->
+                            "Strict: ${dnsStatus.privateDnsHostname}"
+                        dnsStatus?.privateDnsActive == true -> "Automatic (opportunistic)"
+                        else -> "Off"
+                    }
+                    Text(
+                        text = "Private DNS: $modeText  •  ISP DNS servers: ${dnsStatus?.ispDnsServers?.size ?: 0}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Primary: ${com.example.protection.dns.DnsProviders.CLEANBROWSING_FAMILY.dotHostname}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = g.textPrimary
+                    )
+                    Text(
+                        text = "Alternative: ${com.example.protection.dns.DnsProviders.ADGUARD_FAMILY.dotHostname}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Copy Hostname",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = g.primaryAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                        as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(
+                                        android.content.ClipData.newPlainText(
+                                            "Private DNS Hostname",
+                                            com.example.protection.dns.DnsProviders.CLEANBROWSING_FAMILY.dotHostname
+                                        )
+                                    )
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Copied CleanBrowsing Family hostname",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                        Text(
+                            text = "Open Network Settings",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = g.primaryAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    onRefreshDnsStatus()
+                                    runCatching {
+                                        context.startActivity(permissionChecker.createPrivateDnsSettingsIntent())
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (uiState.isRunningDotDiagnostic) {
+                            "Running DoT & Port 853 Diagnostic..."
+                        } else {
+                            "Run DoT & Port 853 Diagnostic"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = if (uiState.isRunningDotDiagnostic) g.textSecondary else g.shieldActive,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !uiState.isRunningDotDiagnostic) {
+                                onRunDotDiagnostic()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                    if (diagnostic != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = diagnostic.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = g.textPrimary
+                        )
+                        diagnostic.providerProbeResults.forEach { probe ->
+                            val statusTag = if (probe.succeeded) {
+                                val ssTag = if (probe.safeSearchVipMatched) " • SafeSearch VIP OK" else ""
+                                "OK (${probe.rttMs}ms)$ssTag"
+                            } else {
+                                "FAIL (${probe.errorClass ?: "error"})"
+                            }
+                            Text(
+                                text = "• ${probe.dotHostname}: $statusTag",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (probe.succeeded) g.shieldActive else g.lockedAmber
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         item {

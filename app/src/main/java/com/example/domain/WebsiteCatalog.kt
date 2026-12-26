@@ -1,7 +1,7 @@
 package com.example.domain
 
 /**
- * User-selectable website categories. Adult-content categories are intentionally absent.
+ * User-selectable website categories, including adult-content protection.
  * Underlying built-in, synced community, and auto-learned domain lists are NEVER
  * shown in the UI — users only toggle categories and add explicit Website Allowlist URLs.
  */
@@ -25,19 +25,18 @@ enum class WebsiteCategory(
     TIME_WASTERS("TIME_WASTERS", "Time Wasters", "Memes, viral quizzes, and endless scroll hubs"),
     DATING("DATING", "Dating", "Dating apps and matchmaking web portals"),
     GAMBLING("GAMBLING", "Gambling", "Betting, sportsbooks, poker, and online casinos"),
-    @Deprecated("Removed from user-facing blocking; retained only to read legacy saved profiles")
-    ADULT("ADULT", "Adult", "Disabled legacy category");
+    ADULT("ADULT", "Adult", "Adult websites, pornography, and explicit content");
 
     companion object {
         fun fromId(id: String?): WebsiteCategory? = entries.firstOrNull { it.id == id }
 
         fun parseCsv(csv: String): Set<WebsiteCategory> {
             if (csv.isBlank()) return emptySet()
-            return csv.split(',').mapNotNull { fromId(it.trim()) }.filterNot { it == ADULT }.toSet()
+            return csv.split(',').mapNotNull { fromId(it.trim()) }.toSet()
         }
 
         fun toCsv(categories: Collection<WebsiteCategory>): String =
-            categories.distinct().filterNot { it == ADULT }.sortedBy { it.ordinal }.joinToString(",") { it.id }
+            categories.distinct().sortedBy { it.ordinal }.joinToString(",") { it.id }
     }
 }
 
@@ -133,6 +132,15 @@ object WebsiteCatalog {
             id = "blocklistproject_torrent",
             category = WebsiteCategory.TV_VIDEO,
             url = "https://raw.githubusercontent.com/blocklistproject/Lists/master/alt-version/torrent-nl.txt"
+        ),
+        // Verified live 2026-12-26 (HTTP 200, 1.87 MiB, 76,838 domains, updated 18 Dec 2026).
+        // Optional heavier secondary (not enabled by default):
+        //   https://raw.githubusercontent.com/blocklistproject/Lists/master/alt-version/porn-nl.txt (17.61 MiB, ~953k domains).
+        // Note: hagezi/dns-blocklists/.../nsfw.txt verified HTTP 404 — do not use.
+        CommunityFilterFeed(
+            id = "stevenblack_porn_only",
+            category = WebsiteCategory.ADULT,
+            url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts"
         )
     )
 
@@ -247,7 +255,12 @@ object WebsiteCatalog {
             "unibet.com", "paddypower.com", "betfair.com", "dream11.com", "mpl.live",
             "rummycircle.com", "jungleerummy.com", "my11circle.com", "roobet.com", "bc.game"
         ),
-
+        WebsiteCategory.ADULT to setOf(
+            "pornhub.com", "xvideos.com", "xnxx.com", "xnxx.tv", "xhamster.com",
+            "redtube.com", "youporn.com", "chaturbate.com", "onlyfans.com", "stripchat.com",
+            "spankbang.com", "eporner.com", "brazzers.com", "tube8.com", "beeg.com",
+            "bongacams.com", "camsoda.com", "xnxx2.com", "pornhub.org", "xhamster.desi"
+        )
     )
 
     /**
@@ -260,7 +273,11 @@ object WebsiteCatalog {
         "docs.google.com", "drive.google.com", "calendar.google.com", "mail.google.com",
         "notion.so", "khanacademy.org", "coursera.org", "edx.org", "mit.edu", "stanford.edu",
         "harvard.edu", "nih.gov", "cdc.gov", "who.int", "mayoclinic.org",
-        "wolframalpha.com", "desmos.com", "overleaf.com"
+        "wolframalpha.com", "desmos.com", "overleaf.com",
+        "themoviedb.org", "imdb.com", "rottentomatoes.com", "letterboxd.com", "justwatch.com",
+        "metacritic.com", "bookmyshow.com", "fandango.com", "cineworld.co.uk", "cineplex.com",
+        "hollywoodreporter.com", "bollywoodhungama.com", "variety.com",
+        "mkvtoolnix.download", "qbittorrent.org"
     )
 
     val CLASSIFIER_SAFE_TLDS: Set<String> = setOf(".edu", ".gov", ".ac.uk", ".ac.in", ".edu.au")

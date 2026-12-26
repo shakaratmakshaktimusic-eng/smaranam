@@ -222,4 +222,147 @@ class YouTubeFiveClientAndOttPiracyTest {
             )
         )
     }
+
+    @Test
+    fun redirectHardening_handlesMultiParamRepeated5PassNonComGoogleDepthAndCycle() {
+        // Multi-param and repeated param
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "redirect.example.org",
+                "https://redirect.example.org/?url=https://safe.com&target=https://netflix.com/watch/1"
+            ).shouldBlock
+        )
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "redirect.example.org",
+                "https://redirect.example.org/?u=https://safe.com&u=https://fmhy.net"
+            ).shouldBlock
+        )
+        // Non-.com Google /url + schemeless URL
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "google.co.in",
+                "www.google.co.in/url?q=https%3A%2F%2Ffmhy.net%2Fvideo"
+            ).shouldBlock
+        )
+        // Spoofed google.evil.com /url?q= is NOT granted Google q= special handling? (redirect keys only, q= ignored)
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.extractAllRedirectTargets(
+                "google.evil.com",
+                "https://google.evil.com/url?q=https://netflix.com"
+            ).isEmpty()
+        )
+        // YouTube outbound redirect IS inspected
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "youtube.com",
+                "https://www.youtube.com/redirect?q=https%3A%2F%2Fnetflix.com"
+            ).shouldBlock
+        )
+        // Protocol-relative redirect target
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "redirect.example.org",
+                "https://redirect.example.org/?url=//netflix.com/watch/123"
+            ).shouldBlock
+        )
+        // 5x percent-encoded URL + key
+        val fiveEncoded = "https%252525253A%252525252F%252525252Fnetflix.com"
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "redirect.example.org",
+                "https://redirect.example.org/?%2575=$fiveEncoded"
+            ).shouldBlock
+        )
+        // Nested depth 3 blocked; depth 4 terminates cleanly
+        val d3 = "https://r1.example/?u=https%3A%2F%2Fr2.example%2F%3Fu%3Dhttps%253A%252F%252Fr3.example%252F%253Fu%253Dhttps%25253A%25252F%25252Fnetflix.com"
+        assertTrue(ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView("r1.example", d3).shouldBlock)
+        val d4 = "https://r0.example/?u=https%3A%2F%2Fr1.example%2F%3Fu%3Dhttps%253A%252F%252Fr2.example%252F%253Fu%253Dhttps%25253A%25252F%25252Fr3.example%25252F%25253Fu%25253Dhttps%2525253A%2525252F%2525252Fnetflix.com"
+        assertFalse(ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView("r0.example", d4).shouldBlock)
+        // Cycle guard terminates cleanly
+        assertFalse(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "a.example",
+                "https://a.example/?u=https%3A%2F%2Fb.example%2F%3Fu%3Dhttps%253A%252F%252Fa.example%252F"
+            ).shouldBlock
+        )
+        // Cap of 16 redirect targets enforced
+        val twentyParams = (1..20).joinToString("&") { "u=https://safe$it.example" }
+        assertEquals(
+            ProhibitedOttAndPiracyPolicy.MAX_REDIRECT_TARGETS_PER_URL,
+            ProhibitedOttAndPiracyPolicy.extractAllRedirectTargets("redir.example", "https://redir.example/?$twentyParams").size
+        )
+    }
+
+    @Test
+    fun generalHostPathsAndMatureMediaCatalog_eliminateFalsePositivesWhileCatchingMirrors() {
+        val allowedBenign = listOf(
+            "github.com" to "https://github.com/org/repo/issues/megathread",
+            "github.com" to "https://github.com/org/fmhy-blocklist",
+            "amazon.com" to "https://www.amazon.com/salp/kindle",
+            "amazon.in" to "https://www.amazon.in/gp/videogame-accessories",
+            "reddit.com" to "https://www.reddit.com/r/piracy_law",
+            "rentry.co" to "https://rentry.co/megathread-linux-tips",
+            "themoviedb.org" to "https://www.themoviedb.org/movie/550",
+            "medicine.com" to "https://medicine.com/download/guide",
+            "upstream.com" to "https://upstream.com/download/v1",
+            "dramatherapy.org" to "https://dramatherapy.org/series/intro",
+            "playts.com" to "https://playts.com/",
+            "myts.com" to "https://myts.com/",
+            "removy.com" to "https://removy.com/",
+            "kenyaa.si" to "https://kenyaa.si/",
+            "myatlantic.bz" to "https://myatlantic.bz/",
+            "cbflix.com" to "https://cbflix.com/",
+            "subflix.io" to "https://subflix.io/",
+            "sflixy.com" to "https://sflixy.com/",
+            "cinebox.com" to "https://cinebox.com/",
+            "cinebook.com" to "https://cinebook.com/",
+            "fprimed.com" to "https://fprimed.com/",
+            "hollywoodreporter.com" to "https://www.hollywoodreporter.com/movies/news",
+            "cineworld.co.uk" to "https://www.cineworld.co.uk/movies/",
+            "mkvtoolnix.download" to "https://mkvtoolnix.download/download/",
+            "qbittorrent.org" to "https://www.qbittorrent.org/download/",
+            "fmhy-blocker.org" to "https://fmhy-blocker.org/",
+            "ofmovies.com" to "https://ofmovies.com/"
+        )
+        for ((host, url) in allowedBenign) {
+            val res = ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(host, url)
+            assertFalse("Expected benign URL $url to be ALLOWED, got ${res.reason}", res.shouldBlock)
+            assertTrue(
+                "Expected MatureMediaCatalog score < 6 for $url",
+                MatureMediaCatalog.scorePiracyOrUnmoderatedMediaSite(host, url, emptyList()) < 6
+            )
+        }
+
+        val blockedMirrors = listOf(
+            "katmoviehd.to", "aniwatchtv.to", "fmovies24.to", "lookmovie2.to",
+            "bflixhd.to", "soap2dayx.to", "hurawatchz.to", "myflixerz.to",
+            "hdhub4u.tv", "vegamovies.nl", "atlantic.bz", "fmhy.net",
+            "nyaa.si", "yts.mx", "movy.to"
+        )
+        for (host in blockedMirrors) {
+            assertTrue(
+                "Expected piracy mirror $host score >= 6",
+                MatureMediaCatalog.scorePiracyOrUnmoderatedMediaSite(host, "https://$host/", emptyList()) >= 6
+            )
+            assertTrue(
+                "Expected policy block for mirror $host",
+                ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(host, "https://$host/").shouldBlock
+            )
+        }
+
+        // Percent-encoded and dot-segment path bypasses still caught
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "github.com",
+                "https://github.com/%66mhy/FMHY"
+            ).shouldBlock
+        )
+        assertTrue(
+            ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                "reddit.com",
+                "https://old.reddit.com/r/foo/../%70iracy"
+            ).shouldBlock
+        )
+    }
 }

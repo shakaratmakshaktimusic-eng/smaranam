@@ -30,7 +30,6 @@ class CompactDomainIndex {
         val snapshot = categoryHashes
 
         for (category in activeCategories) {
-            if (category == WebsiteCategory.ADULT) continue
             val sortedHashes = snapshot[category]
             val learned = autoLearnedByCategory[category]
 
@@ -51,14 +50,12 @@ class CompactDomainIndex {
     }
 
     fun addAutoLearnedHash(category: WebsiteCategory, hash64: Long) {
-        if (category == WebsiteCategory.ADULT) return
         autoLearnedByCategory.getOrPut(category) { ConcurrentHashMap.newKeySet() }.add(hash64)
     }
 
     fun replaceAutoLearnedHashes(hashesByCategory: Map<WebsiteCategory, Set<Long>>) {
         autoLearnedByCategory.clear()
         for ((category, hashes) in hashesByCategory) {
-            if (category == WebsiteCategory.ADULT) continue
             autoLearnedByCategory[category] = ConcurrentHashMap.newKeySet<Long>().apply { addAll(hashes) }
         }
     }
@@ -115,21 +112,29 @@ class CompactDomainIndex {
                     out.writeLong(h)
                 }
             }
-            if (targetFile.exists()) {
-                targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.delete()
+                }
             }
-            tmpFile.renameTo(targetFile)
         }
 
         fun readHashFile(file: File): LongArray {
-            if (!file.exists() || file.length() < 8L) return LongArray(0)
+            val fileLength = file.length()
+            if (!file.exists() || fileLength < 8L) return LongArray(0)
             return runCatching {
                 DataInputStream(BufferedInputStream(file.inputStream(), 16 * 1024)).use { input ->
                     val magic = input.readInt()
                     if (magic != BINARY_MAGIC) return@use LongArray(0)
-                    val count = input.readInt().coerceIn(0, 2_000_000)
-                    val arr = LongArray(count)
-                    for (i in 0 until count) {
+                    val rawCount = input.readInt()
+                    if (rawCount < 0 || rawCount > 2_000_000) return@use LongArray(0)
+                    val remainingBytes = fileLength - 8L
+                    if (rawCount.toLong() * 8L > remainingBytes) return@use LongArray(0)
+                    val arr = LongArray(rawCount)
+                    for (i in 0 until rawCount) {
                         arr[i] = input.readLong()
                     }
                     arr

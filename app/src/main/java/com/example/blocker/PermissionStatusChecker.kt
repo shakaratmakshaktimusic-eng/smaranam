@@ -64,7 +64,8 @@ class PermissionStatusChecker(private val context: Context) {
             true
         }
 
-        val overlayGranted = Settings.canDrawOverlays(context)
+        // SYSTEM_ALERT_WINDOW was removed; TYPE_ACCESSIBILITY_OVERLAY is primary.
+        val overlayGranted = false
         val batteryIgnored = powerManager.isIgnoringBatteryOptimizations(context.packageName)
 
         return GuardPermissionStatus(
@@ -116,6 +117,9 @@ class PermissionStatusChecker(private val context: Context) {
     fun createAccessibilitySettingsIntent(): Intent =
         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
+    fun createPrivateDnsSettingsIntent(): Intent =
+        Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
     fun createDeviceAdminIntent(): Intent {
         val adminComponent = ComponentName(context, FreedomDeviceAdminReceiver::class.java)
         return Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
@@ -135,10 +139,7 @@ class PermissionStatusChecker(private val context: Context) {
         Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     fun createOverlaySettingsIntent(): Intent =
-        Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}")
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        createAppDetailsIntent()
 
     fun createExactAlarmSettingsIntent(): Intent {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

@@ -22,7 +22,7 @@ import java.util.TimeZone
 class FreedomEngineUnitTest {
 
     private val utc = TimeZone.getTimeZone("UTC")
-    private val ownPkg = "com.aistudio.freedom.kxrmvq"
+    private val ownPkg = "com.aistudio.aicontentguard.qvzmxr"
     private val launcherExempt = setOf("com.android.launcher3")
     private val domainIndex = CompactDomainIndex()
 
@@ -271,8 +271,9 @@ class FreedomEngineUnitTest {
             WebsiteCategory.SOCIAL,
             domainIndex.containsDomain("m.instagram.com", setOf(WebsiteCategory.SOCIAL))
         )
-        assertNull(
-            "Legacy adult domains must no longer be automatically blocked",
+        assertEquals(
+            "Restored adult baseline domains must be blocked under ADULT category",
+            WebsiteCategory.ADULT,
             domainIndex.containsDomain("www.pornhub.com", setOf(WebsiteCategory.ADULT))
         )
         assertNull(
@@ -295,8 +296,9 @@ class FreedomEngineUnitTest {
 
             val autoHash = DomainBlockMatcher.fnv1a64("brandnew-unknown-mirror.top")
             loadedIndex.addAutoLearnedHash(WebsiteCategory.ADULT, autoHash)
-            assertNull(
-                "Legacy auto-learned adult hashes must not block",
+            assertEquals(
+                "Auto-learned adult hashes must block under restored ADULT category",
+                WebsiteCategory.ADULT,
                 loadedIndex.containsDomain("brandnew-unknown-mirror.top", setOf(WebsiteCategory.ADULT))
             )
         } finally {
