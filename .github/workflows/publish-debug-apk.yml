@@ -1,0 +1,92 @@
+name: Publish direct debug APK
+
+on:
+  push:
+    branches:
+      - feat/website-protection-safesearch
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag to build
+        required: true
+        default: feat/website-protection-safesearch
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-debug-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.ref }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort | tail -n 1)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager was not found"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" "platforms;android-36.1"
+
+      # The repository's debug build type uses a local keystore. Generate both
+      # aliases referenced by the current and legacy Gradle configurations.
+      - name: Create disposable CI debug keystore
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -noprompt -keystore debug.keystore -storepass android \
+            -alias android -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
+            -dname "CN=Smaranam CI Debug,O=Smaranam,C=IN"
+          keytool -genkeypair -noprompt -keystore debug.keystore -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
+            -dname "CN=Smaranam CI Debug Legacy,O=Smaranam,C=IN"
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Verify APK output
+        run: |
+          set -euo pipefail
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          file app/build/outputs/apk/debug/app-debug.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK as a direct GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          TAG="smaranam-debug-${COMMIT_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" "$APK#Smaranam-debug.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Smaranam debug APK ${COMMIT_SHA:0:7}" \
+            --notes "Installable debug APK built from commit $COMMIT_SHA. This is a debug-signed test build, not a permanent release-signed production APK. Unit tests are run before publication." \
+            --prerelease \
+            --target "$COMMIT_SHA"
