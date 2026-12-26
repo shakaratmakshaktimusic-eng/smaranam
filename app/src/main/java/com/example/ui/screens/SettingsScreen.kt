@@ -12,9 +12,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +50,8 @@ fun SettingsScreen(
     onRefreshDnsStatus: () -> Unit,
     onUpdateFilterListsNow: () -> Unit,
     onSetFilterUpdateFrequency: (FilterUpdateFrequency) -> Unit,
+    onAddAllowedWebsite: (String) -> Unit,
+    onRemoveAllowedWebsite: (String) -> Unit,
     isDnsVpnActive: Boolean,
     isUsingIspFallback: Boolean,
     onStartDnsVpn: () -> Unit,
@@ -281,6 +289,83 @@ fun SettingsScreen(
                             .clickable { onUpdateFilterListsNow() }
                             .padding(vertical = 8.dp)
                     )
+                }
+            }
+        }
+
+        item {
+            var allowedWebsiteInput by remember { mutableStateOf("") }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Website exceptions",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = g.textPrimary
+                )
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text(
+                        text = "Add domains or specific URL patterns that should remain accessible. Adult and explicitly prohibited OTT/piracy rules are not bypassed by an exception.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = allowedWebsiteInput,
+                        onValueChange = { allowedWebsiteInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Domain or URL") },
+                        placeholder = { Text("vedabase.io or example.com/study") }
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Button(
+                        onClick = {
+                            val value = allowedWebsiteInput.trim()
+                            if (value.isNotEmpty()) {
+                                onAddAllowedWebsite(value)
+                                allowedWebsiteInput = ""
+                            }
+                        },
+                        enabled = allowedWebsiteInput.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Add website exception")
+                    }
+                    if (uiState.allowedWebsites.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        GlassDivider()
+                        uiState.allowedWebsites.forEachIndexed { index, item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.pattern,
+                                    color = g.textPrimary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "Remove",
+                                    color = g.lockedAmber,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onRemoveAllowedWebsite(item.pattern) }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
+                            if (index < uiState.allowedWebsites.lastIndex) GlassDivider()
+                        }
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "No website exceptions added.",
+                            color = g.textSecondary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }
