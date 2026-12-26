@@ -1,5 +1,8 @@
 package com.example.protection.dns
 
+import com.example.domain.CompactDomainIndex
+import com.example.domain.DomainBlockMatcher
+import com.example.domain.WebsiteCategory
 import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -31,7 +34,12 @@ class LocalDotBridgeServer(
     private val serverSocketFactory: (host: String, port: Int) -> ServerSocket = { host, port ->
         ServerSocket(port, 16, InetAddress.getByName(host))
     },
-    private val upstreamPortOverride: (DnsProviderSpec) -> Int = { DotClient.DEFAULT_DOT_PORT }
+    private val upstreamPortOverride: (DnsProviderSpec) -> Int = { DotClient.DEFAULT_DOT_PORT },
+    private val domainIndex: CompactDomainIndex? = null,
+    private val customBlockedDomainsProvider: () -> Set<String> = { emptySet() },
+    private val allowedWebPatternsProvider: () -> Set<String> = { emptySet() },
+    private val alwaysOnCategories: Set<WebsiteCategory> =
+        setOf(WebsiteCategory.ADULT, WebsiteCategory.TV_VIDEO)
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
@@ -86,14 +94,35 @@ class LocalDotBridgeServer(
         val question = query.questions.firstOrNull()
             ?: return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_FORMERR)
 
-        // 1. Upstream-independent SafeSearch rewrite
+        // 1. Local category/custom-domain enforcement runs before any upstream request.
+        //    The explicit allowlist is honored for domain blocking, but SafeSearch rewrites
+        //    still apply to allowlisted search engines.
+        val isAllowlisted = DomainBlockMatcher.isAllowedByWebsiteAllowlist(
+            candidateHost = question.name,
+            candidateFullUrl = question.name,
+            allowedPatterns = runCatching { allowedWebPatternsProvider() }.getOrDefault(emptySet())
+        )
+        if (!isAllowlisted) {
+            val categoryMatch = domainIndex?.containsDomain(question.name, alwaysOnCategories)
+            val customMatch = runCatching {
+                DomainBlockMatcher.findMatchingBlockedDomain(
+                    question.name,
+                    customBlockedDomainsProvider()
+                )
+            }.getOrNull()
+            if (categoryMatch != null || customMatch != null) {
+                return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_NXDOMAIN)
+            }
+        }
+
+        // 2. Upstream-independent SafeSearch rewrite
         rewriter.maybeSynthesizeResponse(query)?.let { return it }
 
-        // 2. Fresh cache hit for currently active provider
+        // 3. Fresh cache hit for currently active provider
         val activeId = selector.currentActiveProviderId()
         cache.getFresh(question, activeId, query.id)?.let { return it }
 
-        // 3. Query filtered providers in selector priority order
+        // 4. Query filtered providers in selector priority order
         val candidates = selector.candidateOrder()
         for (provider in candidates) {
             try {
@@ -116,7 +145,7 @@ class LocalDotBridgeServer(
             }
         }
 
-        // 4. Serve-stale fallback (RFC 8767) from preferred/any filtered provider
+        // 5. Serve-stale fallback (RFC 8767) from preferred/any filtered provider
         for (provider in selector.providers) {
             cache.getStale(question, provider.id, query.id)?.let { return it.responseBytes }
         }
