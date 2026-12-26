@@ -303,7 +303,7 @@ fun SettingsScreen(
                 )
                 GlassCard(contentPadding = PaddingValues(14.dp)) {
                     Text(
-                        text = "Add domains or specific URL patterns that should remain accessible. Adult and explicitly prohibited OTT/piracy rules are not bypassed by an exception.",
+                        text = "Add domains or specific URL patterns to allow through ordinary website category/custom-domain filters. SafeSearch rewriting remains active for supported search engines.",
                         style = MaterialTheme.typography.bodySmall,
                         color = g.textSecondary
                     )
