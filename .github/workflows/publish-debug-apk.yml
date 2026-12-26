@@ -16,7 +16,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: publish-debug-apk-${{ github.ref }}
+  group: publish-debug-apk-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
