@@ -94,6 +94,13 @@ class LocalDotBridgeServer(
         val question = query.questions.firstOrNull()
             ?: return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_FORMERR)
 
+        // Stop the most common browser DoH endpoints from escaping the DNS policy. This is
+        // defense-in-depth, not a complete DoH firewall: hard-coded IPs and private endpoints
+        // can still bypass a DNS-only tunnel.
+        if (question.name in KNOWN_DOH_RESOLVER_HOSTS) {
+            return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_NXDOMAIN)
+        }
+
         // 1. Local category/custom-domain enforcement runs before any upstream request.
         //    The explicit allowlist is honored for domain blocking, but SafeSearch rewrites
         //    still apply to allowlisted search engines.
@@ -194,5 +201,17 @@ class LocalDotBridgeServer(
 
     companion object {
         private const val MAX_QUERIES_PER_CONNECTION = 16
+
+        private val KNOWN_DOH_RESOLVER_HOSTS = setOf(
+            "dns.google",
+            "cloudflare-dns.com",
+            "mozilla.cloudflare-dns.com",
+            "one.one.one.one",
+            "doh.opendns.com",
+            "dns.quad9.net",
+            "dns.adguard-dns.com",
+            "dns-family.adguard.com",
+            "doh.cleanbrowsing.org"
+        )
     }
 }
