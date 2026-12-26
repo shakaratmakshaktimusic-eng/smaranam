@@ -1,66 +1,34 @@
 package com.example.blocker
 
-import android.app.AlarmManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.UserManager
 import com.example.FreedomApplication
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import com.example.protection.coordinator.FilterListSyncJobService
 
 /**
- * Handles exact AlarmManager triggers for automatic schedule activation/deactivation,
- * reboot recovery (BOOT_COMPLETED / LOCKED_BOOT_COMPLETED), app upgrades, exact alarm
- * permission changes, and system clock/timezone changes.
+ * Restores the periodic website-filter update job after boot and app replacement.
+ * Focus-session alarms and app-blocking reconciliation are intentionally not used.
  */
 class FreedomSystemReceiver : BroadcastReceiver() {
-
     override fun onReceive(context: Context, intent: Intent?) {
-        val action = intent?.action ?: return
-        // Direct Boot guard: never touch credential-encrypted (CE) storage while locked.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val um = context.getSystemService(Context.USER_SERVICE) as? UserManager
-            if (um != null && !um.isUserUnlocked) {
-                return
-            }
-        }
-        if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
-            // Defer Room / SharedPreferences access until BOOT_COMPLETED after user unlock.
-            return
-        }
-        val app = context.applicationContext as? FreedomApplication ?: return
-        val pendingResult = goAsync()
-
-        val isExactAlarmPermChanged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            action == AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
-
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                when {
-                    action == Intent.ACTION_BOOT_COMPLETED ||
-                        action == ACTION_QUICKBOOT_POWERON ||
-                        action == ACTION_HTC_QUICKBOOT_POWERON -> {
-                        app.container.repository.onDeviceBooted()
-                    }
-                    action == Intent.ACTION_TIME_CHANGED ||
-                        action == Intent.ACTION_TIMEZONE_CHANGED ||
-                        action == Intent.ACTION_MY_PACKAGE_REPLACED ||
-                        action == ACTION_EVALUATE_SESSIONS ||
-                        isExactAlarmPermChanged -> {
-                        app.container.repository.reconcileSessionState()
-                    }
+        when (intent?.action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            ACTION_QUICKBOOT_POWERON,
+            ACTION_HTC_QUICKBOOT_POWERON -> {
+                val app = context.applicationContext as? FreedomApplication ?: return
+                runCatching {
+                    FilterListSyncJobService.schedule(
+                        app,
+                        app.container.fastStore.getFilterUpdateFrequency()
+                    )
                 }
-            } finally {
-                pendingResult.finish()
             }
         }
     }
 
     companion object {
-        const val ACTION_EVALUATE_SESSIONS = "com.example.freedom.ACTION_EVALUATE_SESSIONS"
         private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
         private const val ACTION_HTC_QUICKBOOT_POWERON = "com.htc.intent.action.QUICKBOOT_POWERON"
     }
