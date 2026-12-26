@@ -373,12 +373,9 @@ class FreedomAccessibilityService : AccessibilityService() {
         FreedomBlockNotifier.ensureChannel(this)
         _isRunning.value = true
         instance = this
-        registerTimeAndScreenReceiver()
         // Warm dynamic browser discovery cache for reliable URL extraction.
         (applicationContext as? FreedomApplication)?.container?.installedAppsProvider?.getInstalledBrowserPackages(forceRefresh = true)
-        // Immediately reconcile schedules & arm transition timer even if OS restarted
-        // the AccessibilityService in the background without opening Smaranam.
-        requestScheduleReconciliation(force = true)
+        // Focus-session alarms and app-blocking reconciliation are not active in this build.
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

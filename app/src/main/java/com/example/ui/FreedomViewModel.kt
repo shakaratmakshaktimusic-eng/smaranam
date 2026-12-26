@@ -283,43 +283,9 @@ class FreedomViewModel(application: Application) : AndroidViewModel(application)
     )
 
     init {
+        // Discover browser packages used by the website URL extraction layer.
+        // Legacy focus-session restoration and countdown polling are deliberately disabled.
         refreshInstalledApps()
-        viewModelScope.launch {
-            repository.reconcileSessionState()
-        }
-        // Only tick countdown while a focus session is active (0 recompositions when idle!)
-        viewModelScope.launch {
-            while (isActive) {
-                val active = uiState.value.activeSession
-                if (active != null && active.active) {
-                    val rem = computeRemaining(active)
-                    _remainingMillis.value = rem
-                    if (rem == 0L) {
-                        repository.reconcileSessionState()
-                    }
-                    delay(1_000L)
-                } else {
-                    if (_remainingMillis.value != 0L) {
-                        _remainingMillis.value = 0L
-                    }
-                    val nextTransitionWallMs = fastStore.getNextScheduleTransitionWallMs()
-                    if (nextTransitionWallMs > 0L && System.currentTimeMillis() >= nextTransitionWallMs) {
-                        repository.reconcileSessionState()
-                    }
-                    delay(1_000L)
-                }
-            }
-        }
-    }
-
-    private fun computeRemaining(active: FocusSessionEntity): Long {
-        val wallRem = (active.endWallMs - System.currentTimeMillis()).coerceAtLeast(0L)
-        val monoRem = if (active.endElapsedRealtimeMs > 0L) {
-            (active.endElapsedRealtimeMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        return maxOf(wallRem, monoRem)
     }
 
     fun refreshPermissions() {

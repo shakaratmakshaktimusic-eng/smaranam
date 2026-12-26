@@ -37,3 +37,10 @@ Smaranam does not block installed apps, manage focus sessions, control YouTube p
 Run `./gradlew :app:testDebugUnitTest` and `./gradlew :app:assembleDebug`. The branch's `Publish direct debug APK` workflow runs tests first, builds the current commit and publishes a standalone debug-signed APK as a GitHub Release asset.
 
 A successful build does not prove device enforcement. The DNS tunnel, Android Always-on VPN behavior, OEM power management and app-specific DoH bypasses require real-device testing.
+
+## Legacy feature isolation
+
+The active app entry point contains only website-protection Settings. Legacy focus-session
+records from earlier versions are not restored at startup, no session countdown loop is
+started, and the Accessibility service does not reconcile focus schedules. YouTube Study
+Mode is forced off in the website-protection service path.

@@ -88,10 +88,9 @@ class FreedomRepository(
     val approvedYouTubeChannelsFlow: Flow<List<ApprovedYouTubeChannelEntity>> = dao.observeApprovedYouTubeChannels()
 
     suspend fun initialize() {
-        ensureDefaultBlocklistExists()
-        syncApprovedYouTubeChannelsToFastStore()
+        // Startup initializes only website-protection data. It deliberately does not
+        // recreate legacy app-blocklists, YouTube approvals, or focus sessions.
         filterSyncEngine.loadCachedIndexIntoMemory()
-        reconcileSessionState()
         filterSyncEngine.syncIfDue()
     }
 
