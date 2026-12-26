@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,26 +10,25 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.blocker.PermissionStatusChecker
-import com.example.domain.ThemeMode
+import com.example.domain.FilterUpdateFrequency
+import com.example.protection.dns.DnsEnforcementLayer
+import com.example.protection.dns.DnsProviders
 import com.example.ui.FreedomUiState
 import com.example.ui.theme.DevotionalArtworkBanner
 import com.example.ui.theme.FreedomGlass
-import com.example.ui.theme.FreedomSwitch
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassDivider
 import com.example.ui.theme.GlassSegmentedControl
@@ -40,10 +38,10 @@ import com.example.ui.theme.SmaranamIcons
 fun SettingsScreen(
     uiState: FreedomUiState,
     permissionChecker: PermissionStatusChecker,
-    onSetThemeMode: (ThemeMode) -> Unit,
-    onSetLockedModeDefault: (Boolean) -> Unit,
-    onRunDotDiagnostic: () -> Unit = {},
-    onRefreshDnsStatus: () -> Unit = {},
+    onRunDotDiagnostic: () -> Unit,
+    onRefreshDnsStatus: () -> Unit,
+    onUpdateFilterListsNow: () -> Unit,
+    onSetFilterUpdateFrequency: (FilterUpdateFrequency) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val g = FreedomGlass.colors
@@ -61,161 +59,156 @@ fun SettingsScreen(
             DevotionalArtworkBanner(
                 drawableResId = R.drawable.img_sessions_temple_twilight,
                 contentDescription = "Devotional twilight artwork",
-                overline = "A CALMER PHONE",
+                overline = "SMARANAM PROTECTION",
                 title = "Settings",
-                subtitle = "Only the essentials for reliable focus.",
+                subtitle = "Website filters and SafeSearch protection.",
                 minHeight = 132.dp,
-                badgeText = if (permissions?.isCoreBlockingReady == true) "Protection ready" else "Setup needed"
+                badgeText = if (permissions?.isCoreBlockingReady == true) "Accessibility enabled" else "Setup needed"
             )
         }
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Website & SafeSearch DNS",
+                    text = "Network SafeSearch",
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = g.textPrimary
                 )
                 GlassCard(contentPadding = PaddingValues(18.dp)) {
                     val layerLabel = when (dnsStatus?.effectiveLayer) {
-                        com.example.protection.dns.DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED ->
-                            "Network Private DNS"
-                        com.example.protection.dns.DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK ->
-                            "Accessibility Emergency Fallback"
-                        com.example.protection.dns.DnsEnforcementLayer.LOCAL_DOT_BRIDGE_POC ->
-                            "Local DoT Bridge (PoC)"
-                        else -> "Checking..."
+                        DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED -> "Android Private DNS"
+                        DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK -> "Accessibility fallback"
+                        DnsEnforcementLayer.LOCAL_DOT_BRIDGE_POC -> "Local DNS bridge test"
+                        else -> "Checking network DNS"
                     }
                     val layerColor = when (dnsStatus?.effectiveLayer) {
-                        com.example.protection.dns.DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED ->
-                            g.shieldActive
-                        com.example.protection.dns.DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK ->
-                            g.lockedAmber
+                        DnsEnforcementLayer.NETWORK_PRIVATE_DNS_VERIFIED -> g.shieldActive
+                        DnsEnforcementLayer.EMERGENCY_ACCESSIBILITY_FALLBACK -> g.lockedAmber
                         else -> g.textSecondary
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = layerLabel,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = layerColor
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = dnsStatus?.statusSummary ?: "Checking Private DNS configuration...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = g.textSecondary
-                            )
-                        }
-                    }
+                    Text(
+                        text = layerLabel,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = layerColor
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = dnsStatus?.statusSummary ?: "Reading Android Private DNS status…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
                     Spacer(Modifier.height(10.dp))
                     GlassDivider()
                     Spacer(Modifier.height(10.dp))
-                    val modeText = when {
-                        dnsStatus?.privateDnsActive == true && !dnsStatus.privateDnsHostname.isNullOrBlank() ->
-                            "Strict: ${dnsStatus.privateDnsHostname}"
-                        dnsStatus?.privateDnsActive == true -> "Automatic (opportunistic)"
-                        else -> "Off"
-                    }
                     Text(
-                        text = "Private DNS: $modeText  •  ISP DNS servers: ${dnsStatus?.ispDnsServers?.size ?: 0}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = g.textSecondary
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Primary: ${com.example.protection.dns.DnsProviders.CLEANBROWSING_FAMILY.dotHostname}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        text = "Recommended filtered DNS",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = g.textPrimary
                     )
                     Text(
-                        text = "Alternative: ${com.example.protection.dns.DnsProviders.ADGUARD_FAMILY.dotHostname}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = g.textSecondary
+                        text = DnsProviders.CLEANBROWSING_FAMILY.dotHostname,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = g.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                copyText(context, DnsProviders.CLEANBROWSING_FAMILY.dotHostname)
+                            }
+                            .padding(vertical = 6.dp)
                     )
-                    Spacer(Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "Copy Hostname",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = g.primaryAccent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                                        as? android.content.ClipboardManager
-                                    cm?.setPrimaryClip(
-                                        android.content.ClipData.newPlainText(
-                                            "Private DNS Hostname",
-                                            com.example.protection.dns.DnsProviders.CLEANBROWSING_FAMILY.dotHostname
-                                        )
-                                    )
-                                    android.widget.Toast.makeText(
-                                        context,
-                                        "Copied CleanBrowsing Family hostname",
-                                        android.widget.Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        )
-                        Text(
-                            text = "Open Network Settings",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = g.primaryAccent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    onRefreshDnsStatus()
-                                    runCatching {
-                                        context.startActivity(permissionChecker.createPrivateDnsSettingsIntent())
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
                     Text(
-                        text = if (uiState.isRunningDotDiagnostic) {
-                            "Running DoT & Port 853 Diagnostic..."
-                        } else {
-                            "Run DoT & Port 853 Diagnostic"
-                        },
+                        text = "Alternative: ${DnsProviders.ADGUARD_FAMILY.dotHostname}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                copyText(context, DnsProviders.ADGUARD_FAMILY.dotHostname)
+                            }
+                            .padding(vertical = 6.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Open Android Private DNS settings",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = g.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                onRefreshDnsStatus()
+                                runCatching {
+                                    context.startActivity(permissionChecker.createPrivateDnsSettingsIntent())
+                                }
+                            }
+                            .padding(vertical = 8.dp)
+                    )
+                    Text(
+                        text = if (uiState.isRunningDotDiagnostic) "Testing filtered DNS providers…" else "Test DNS providers",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         color = if (uiState.isRunningDotDiagnostic) g.textSecondary else g.shieldActive,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !uiState.isRunningDotDiagnostic) {
-                                onRunDotDiagnostic()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !uiState.isRunningDotDiagnostic) { onRunDotDiagnostic() }
+                            .padding(vertical = 8.dp)
                     )
                     if (diagnostic != null) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = diagnostic.summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = g.textPrimary
-                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(diagnostic.summary, color = g.textPrimary, style = MaterialTheme.typography.bodySmall)
                         diagnostic.providerProbeResults.forEach { probe ->
-                            val statusTag = if (probe.succeeded) {
-                                val ssTag = if (probe.safeSearchVipMatched) " • SafeSearch VIP OK" else ""
-                                "OK (${probe.rttMs}ms)$ssTag"
-                            } else {
-                                "FAIL (${probe.errorClass ?: "error"})"
-                            }
+                            val status = if (probe.succeeded) "Reachable (${probe.rttMs} ms)" else "Unavailable (${probe.errorClass ?: "error"})"
                             Text(
-                                text = "• ${probe.dotHostname}: $statusTag",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (probe.succeeded) g.shieldActive else g.lockedAmber
+                                text = "${probe.dotHostname}: $status",
+                                color = if (probe.succeeded) g.shieldActive else g.lockedAmber,
+                                style = MaterialTheme.typography.bodySmall
                             )
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "A provider connectivity test is not proof that system DNS traffic is passing through Smaranam.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                }
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Website filter lists",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = g.textPrimary
+                )
+                GlassCard(contentPadding = PaddingValues(18.dp)) {
+                    Text(
+                        text = "Update frequency",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = g.textPrimary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    GlassSegmentedControl(
+                        options = FilterUpdateFrequency.entries.map { it.label },
+                        selectedIndex = FilterUpdateFrequency.entries.indexOf(uiState.filterUpdateFrequency).coerceAtLeast(0),
+                        onSelect = { index -> FilterUpdateFrequency.entries.getOrNull(index)?.let(onSetFilterUpdateFrequency) },
+                        testTagPrefix = "filter_update_frequency"
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Daily updates are the default. Android may defer background jobs to save battery; cached lists remain available offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Update lists now",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = g.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onUpdateFilterListsNow() }
+                            .padding(vertical = 8.dp)
+                    )
                 }
             }
         }
@@ -228,135 +221,42 @@ fun SettingsScreen(
                     color = g.textPrimary
                 )
                 GlassCard(contentPadding = PaddingValues(vertical = 4.dp)) {
-                    PermissionRow(
-                        icon = SmaranamIcons.Security,
-                        title = "Accessibility Service",
-                        subtitle = "Runs the app and website blocking rules.",
-                        granted = permissions?.accessibilityEnabled == true && permissions.accessibilityServiceConnected
-                    ) {
-                        runCatching { context.startActivity(permissionChecker.createAccessibilitySettingsIntent()) }
-                    }
-                    GlassDivider()
-                    PermissionRow(
-                        icon = SmaranamIcons.AdminPanelSettings,
-                        title = "Device Administrator",
-                        subtitle = "Adds uninstall protection during locked sessions.",
-                        granted = permissions?.deviceAdminEnabled == true
-                    ) {
-                        runCatching { context.startActivity(permissionChecker.createDeviceAdminIntent()) }
-                    }
-                    GlassDivider()
-                    PermissionRow(
-                        icon = SmaranamIcons.NotificationsActive,
-                        title = "Notification Access",
-                        subtitle = "Enforces YouTube Study Mode background playback rules.",
-                        granted = permissions?.notificationListenerEnabled == true
-                    ) {
-                        runCatching { context.startActivity(permissionChecker.createNotificationListenerSettingsIntent()) }
-                    }
-                }
-            }
-        }
-
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Focus protection",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                    color = g.textPrimary
-                )
-                GlassCard(contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                runCatching {
+                                    context.startActivity(permissionChecker.createAccessibilitySettingsIntent())
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text("♧", color = g.primaryAccent, style = MaterialTheme.typography.titleLarge)
+                        Spacer(Modifier.height(0.dp))
+                        Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text("Accessibility service", color = g.textPrimary, fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = "Locked Mode by default",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = g.textPrimary
-                            )
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                text = "Make active focus sessions harder to exit.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = g.textSecondary
+                                "Required to enforce browser website rules and protect SafeSearch in the Google app.",
+                                color = g.textSecondary,
+                                style = MaterialTheme.typography.bodySmall
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        FreedomSwitch(
-                            checked = uiState.lockedModeDefault,
-                            onCheckedChange = onSetLockedModeDefault
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Appearance",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                    color = g.textPrimary
-                )
-                GlassCard(contentPadding = PaddingValues(18.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = SmaranamIcons.Palette,
-                            contentDescription = null,
-                            tint = g.primaryAccent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "Theme",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = g.textPrimary
+                            if (permissions?.accessibilityEnabled == true && permissions.accessibilityServiceConnected) "Enabled" else "Set up",
+                            color = if (permissions?.accessibilityEnabled == true && permissions.accessibilityServiceConnected) g.shieldActive else g.lockedAmber,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
-                    GlassSegmentedControl(
-                        options = ThemeMode.entries.map { it.label },
-                        selectedIndex = uiState.themeMode.ordinal,
-                        onSelect = { onSetThemeMode(ThemeMode.entries[it]) },
-                        testTagPrefix = "theme_mode"
-                    )
                 }
             }
         }
     }
 }
 
-@Composable
-private fun PermissionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    subtitle: String,
-    granted: Boolean,
-    onClick: () -> Unit
-) {
-    val g = FreedomGlass.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(icon, contentDescription = null, tint = g.primaryAccent, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = g.textPrimary, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = g.textSecondary, style = MaterialTheme.typography.bodySmall)
-        }
-        Text(
-            text = if (granted) "Enabled" else "Set up",
-            color = if (granted) g.shieldActive else g.lockedAmber,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .padding(horizontal = 8.dp, vertical = 6.dp)
-        )
-    }
+private fun copyText(context: android.content.Context, value: String) {
+    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+        as? android.content.ClipboardManager
+    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Private DNS hostname", value))
+    android.widget.Toast.makeText(context, "Copied DNS hostname", android.widget.Toast.LENGTH_SHORT).show()
 }
