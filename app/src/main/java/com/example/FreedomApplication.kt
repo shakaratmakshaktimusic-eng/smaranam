@@ -1,7 +1,6 @@
 package com.example
 
 import android.app.Application
-import com.example.blocker.FreedomMonitorService
 import com.example.blocker.PermissionStatusChecker
 import com.example.blocker.SessionAlarmScheduler
 import com.example.data.local.FastBlockStateStore
@@ -87,7 +86,6 @@ class FreedomApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        FreedomMonitorService.ensureNotificationChannels(this)
         container = FreedomContainer(this)
         runCatching { container.privateDnsStatusMonitor.start() }
         runCatching { container.protectionModeCoordinator.start() }
