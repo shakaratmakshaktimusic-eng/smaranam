@@ -184,12 +184,12 @@ class CoordinatorAndLifecycleTest {
 
         assertFalse(
             "Smaranam must stay hidden from the launcher",
-            xmlNoComments.contains("<category android:name=\\"android.intent.category.LAUNCHER\\" />")
+            xmlNoComments.contains("<category android:name=\"android.intent.category.LAUNCHER\" />")
         )
         assertTrue(
             "App info must expose the in-app settings entry",
-            xmlNoComments.contains("<action android:name=\\"android.intent.action.APPLICATION_PREFERENCES\\" />") &&
-                xmlNoComments.contains("<category android:name=\\"android.intent.category.DEFAULT\\" />")
+            xmlNoComments.contains("<action android:name=\"android.intent.action.APPLICATION_PREFERENCES\" />") &&
+                xmlNoComments.contains("<category android:name=\"android.intent.category.DEFAULT\" />")
         )
     }
 }
