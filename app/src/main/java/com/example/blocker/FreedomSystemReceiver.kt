@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.UserManager
 import com.example.FreedomApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,17 @@ class FreedomSystemReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
+        // Direct Boot guard: never touch credential-encrypted (CE) storage while locked.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val um = context.getSystemService(Context.USER_SERVICE) as? UserManager
+            if (um != null && !um.isUserUnlocked) {
+                return
+            }
+        }
+        if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+            // Defer Room / SharedPreferences access until BOOT_COMPLETED after user unlock.
+            return
+        }
         val app = context.applicationContext as? FreedomApplication ?: return
         val pendingResult = goAsync()
 
@@ -29,7 +41,6 @@ class FreedomSystemReceiver : BroadcastReceiver() {
             try {
                 when {
                     action == Intent.ACTION_BOOT_COMPLETED ||
-                        action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
                         action == ACTION_QUICKBOOT_POWERON ||
                         action == ACTION_HTC_QUICKBOOT_POWERON -> {
                         app.container.repository.onDeviceBooted()

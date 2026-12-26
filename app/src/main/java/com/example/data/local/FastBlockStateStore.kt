@@ -321,6 +321,37 @@ class FastBlockStateStore(context: Context) {
         cachedApprovedChannels = current.copy(videoToChannelIdCache = updatedMap)
     }
 
+    // --- DNS / SafeSearch Emergency Fallback Preferences (Additive Keys) ---
+    fun getPreferredDnsProviderId(): String =
+        prefs.getString(KEY_PREFERRED_DNS_PROVIDER_ID, "cleanbrowsing_family") ?: "cleanbrowsing_family"
+
+    fun setPreferredDnsProviderId(providerId: String) {
+        prefs.edit().putString(KEY_PREFERRED_DNS_PROVIDER_ID, providerId.trim()).apply()
+    }
+
+    fun getDnsYouTubeMode(): com.example.protection.dns.YouTubeRestrictedModePolicy =
+        com.example.protection.dns.YouTubeRestrictedModePolicy.fromId(
+            prefs.getString(KEY_DNS_YOUTUBE_MODE, com.example.protection.dns.YouTubeRestrictedModePolicy.OFF.name)
+        )
+
+    fun setDnsYouTubeMode(mode: com.example.protection.dns.YouTubeRestrictedModePolicy) {
+        prefs.edit().putString(KEY_DNS_YOUTUBE_MODE, mode.name).apply()
+    }
+
+    fun isBlockImageSearchEmergencyEnabled(): Boolean =
+        prefs.getBoolean(KEY_BLOCK_IMAGE_SEARCH_EMERGENCY, true)
+
+    fun setBlockImageSearchEmergencyEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BLOCK_IMAGE_SEARCH_EMERGENCY, enabled).apply()
+    }
+
+    fun isEmergencyDnsFallbackEnabled(): Boolean =
+        prefs.getBoolean(KEY_EMERGENCY_DNS_FALLBACK_ENABLED, true)
+
+    fun setEmergencyDnsFallbackEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_EMERGENCY_DNS_FALLBACK_ENABLED, enabled).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "freedom_fast_block_state_v3"
         private const val KEY_IS_ACTIVE = "is_active"
@@ -356,5 +387,11 @@ class FastBlockStateStore(context: Context) {
         private const val KEY_APPROVED_YT_HANDLES = "cp_approved_yt_handles"
         private const val KEY_APPROVED_YT_TITLES = "cp_approved_yt_titles"
         private const val KEY_YT_VIDEO_CACHE_PAIRS = "cp_yt_video_cache_pairs"
+
+        // DNS / SafeSearch Emergency Fallback Keys (Additive)
+        private const val KEY_PREFERRED_DNS_PROVIDER_ID = "preferred_dns_provider_id"
+        private const val KEY_DNS_YOUTUBE_MODE = "dns_youtube_mode"
+        private const val KEY_BLOCK_IMAGE_SEARCH_EMERGENCY = "block_image_search_emergency"
+        private const val KEY_EMERGENCY_DNS_FALLBACK_ENABLED = "emergency_dns_fallback_enabled"
     }
 }

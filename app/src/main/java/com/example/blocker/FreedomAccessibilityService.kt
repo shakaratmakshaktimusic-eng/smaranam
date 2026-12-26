@@ -33,6 +33,8 @@ import com.example.domain.YouTubeChannelVerificationTracker
 import com.example.domain.YouTubeClientRegistry
 import com.example.domain.YouTubeStudyEngine
 import com.example.domain.YouTubeSubscriptionSyncEngine
+import com.example.protection.web.WebPolicyDecision
+import com.example.protection.web.WebPolicyRequest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,8 +55,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *     termination + heads-up notification.
  *  2. Semantic floating-window & PiP teardown without blind coordinate clicks or drags.
  *  3. Locked Mode 5-minute continuous Emergency Settings Waiting Room -> 3-minute unlock.
- *  4. Website Allowlist, Full Internet Browsing Block, hostname filters, SafeSearch, and
- *     YouTube Study Mode.
+ *  4. Website Allowlist, Full Internet Browsing Block, hostname filters, SafeSearch,
+ *     emergency image-search fallback, and YouTube Study Mode.
  */
 class FreedomAccessibilityService : AccessibilityService() {
 
@@ -65,6 +67,19 @@ class FreedomAccessibilityService : AccessibilityService() {
     // Per-target throttling prevents one busy package from suppressing enforcement for another.
     private val lastEnforcementTimesMs = ConcurrentHashMap<String, Long>()
     private val lastContentEventTimesMs = ConcurrentHashMap<String, Long>()
+
+    // Per-package SafeSearch redirect-loop guard (target URL -> elapsedRealtime ms).
+    private data class RecentRedirect(val normalizedUrl: String, val atElapsedMs: Long)
+    private val lastSafeSearchRedirects = ConcurrentHashMap<String, RecentRedirect>()
+
+    private fun shouldSuppressSafeSearchRedirect(pkg: String, targetUrl: String, nowElapsedMs: Long): Boolean {
+        val prev = lastSafeSearchRedirects[pkg]
+        if (prev != null && prev.normalizedUrl == targetUrl && (nowElapsedMs - prev.atElapsedMs) in 0L..6_000L) {
+            return true
+        }
+        lastSafeSearchRedirects[pkg] = RecentRedirect(targetUrl, nowElapsedMs)
+        return false
+    }
 
     // Phase 1: Epoch, tab-fingerprint, pending-revalidation, and per-package throttle state
 
@@ -555,7 +570,8 @@ class FreedomAccessibilityService : AccessibilityService() {
                     isUrlBarFocused = webInspection.isUrlBarFocused,
                     isPictureInPicture = isPip,
                     isFloatingWindow = isFloating,
-                    isSplitScreenActive = hasSplitDivider
+                    isSplitScreenActive = hasSplitDivider,
+                    rawUrlWithQuery = webInspection.rawUrlWithQuery
                 )
             )
         }
@@ -590,7 +606,8 @@ class FreedomAccessibilityService : AccessibilityService() {
                     extractedFullUrl = webInspection.extractedFullUrl,
                     isKnownBrowser = webInspection.isKnownBrowser,
                     isCustomTabOrWebView = webInspection.isCustomTabOrWebView,
-                    isUrlBarFocused = webInspection.isUrlBarFocused
+                    isUrlBarFocused = webInspection.isUrlBarFocused,
+                    rawUrlWithQuery = webInspection.rawUrlWithQuery
                 )
             )
         }
@@ -947,7 +964,8 @@ class FreedomAccessibilityService : AccessibilityService() {
                     extractedFullUrl = checkWeb.extractedFullUrl,
                     isKnownBrowser = true,
                     isCustomTabOrWebView = checkWeb.isCustomTabOrWebView,
-                    isUrlBarFocused = false
+                    isUrlBarFocused = false,
+                    rawUrlWithQuery = checkWeb.rawUrlWithQuery
                 )
                 val reDecision = BlockDecisionEngine.evaluateWindows(
                     windows = listOf(obs),
@@ -1289,16 +1307,21 @@ class FreedomAccessibilityService : AccessibilityService() {
 
             val appLabel = container.installedAppsProvider.getAppLabel(pkg)
 
+            val emergencyImageSearchBlock =
+                container.protectionModeCoordinator.currentStatus().emergencyModeActive &&
+                    container.fastStore.isBlockImageSearchEmergencyEnabled()
+
             // Forced SafeSearch applies to the native Google app only; YouTube is never
             // treated as a search engine and remains unrestricted unless Study Mode is on.
             if (pkg == GOOGLE_SEARCH_APP_PACKAGE && contentConfig.safeSearchEnabled) {
                 val snippets = collectVisibleText(root)
-                val focusedQuery = extractFocusedSearchQuery(root)
+                val focusedQuery = BrowserUrlExtractor.extractGoogleAppSearchQuery(root, allowFocused = true)
                 when (val decision = SafeSearchEngine.evaluateNativeGoogleApp(
                     query = focusedQuery,
                     visibleSnippets = snippets,
                     config = contentConfig,
-                    strictMode = strictMode
+                    strictMode = strictMode,
+                    emergencyImageSearchBlock = emergencyImageSearchBlock
                 )) {
                     is SafeSearchEngine.NativeGoogleAppDecision.BlockSafeSearchTamper -> {
                         enforceContentProtectionEviction(
@@ -1312,7 +1335,10 @@ class FreedomAccessibilityService : AccessibilityService() {
                         return
                     }
                     is SafeSearchEngine.NativeGoogleAppDecision.EnforceSafeSearchInBrowser -> {
-                        if (!shouldThrottle("safesearch:$pkg", 1_400L)) {
+                        val nowE = SystemClock.elapsedRealtime()
+                        if (!shouldSuppressSafeSearchRedirect(pkg, decision.enforcedUrl, nowE) &&
+                            !shouldThrottle("safesearch:$pkg", 1_400L)
+                        ) {
                             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(decision.enforcedUrl))
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             if (runCatching { startActivity(intent) }.isFailure) {
@@ -1328,7 +1354,19 @@ class FreedomAccessibilityService : AccessibilityService() {
                         }
                         return
                     }
-                    is SafeSearchEngine.NativeGoogleAppDecision.ImageSearchActive,
+                    is SafeSearchEngine.NativeGoogleAppDecision.ImageSearchActive -> {
+                        if (decision.isBlocked) {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = true,
+                                reason = decision.reason ?: "Google Images blocked while Private DNS fallback is active",
+                                notificationText = "Accessibility Emergency Fallback: Image search is temporarily blocked until Private DNS recovers.",
+                                sessionId = sessionId,
+                                isNativeThirdPartyApp = true
+                            )
+                            return
+                        }
+                    }
                     SafeSearchEngine.NativeGoogleAppDecision.None -> Unit
                 }
             }
@@ -1671,6 +1709,17 @@ class FreedomAccessibilityService : AccessibilityService() {
             val dynamicBrowsers = container.installedAppsProvider.getInstalledBrowserPackages()
             val isGoogleApp = BrowserUrlExtractor.isGoogleAppPackage(pkg)
             val isKnownBrowserOrGoogle = BrowserUrlExtractor.isBrowserPackage(pkg, dynamicBrowsers) || isGoogleApp
+            if (!isKnownBrowserOrGoogle &&
+                BrowserUrlExtractor.shouldSkipWindowInspection(
+                    packageName = pkg,
+                    windowClassName = classForWindow,
+                    dynamicBrowserPackages = dynamicBrowsers,
+                    exemptPackages = dynamicExempt,
+                    isWebViewLikelyActive = BrowserUrlExtractor.looksLikeWebContainerClass(classForWindow)
+                )
+            ) {
+                continue
+            }
             val rawWebInfo = BrowserUrlExtractor.inspectWindow(root, pkg, classForWindow, dynamicBrowsers)
             val webInfo = resolveEffectiveWebInspection(pkg, rawWebInfo, SystemClock.elapsedRealtime())
             val isBrowserOrWeb = isKnownBrowserOrGoogle ||
@@ -1678,8 +1727,7 @@ class FreedomAccessibilityService : AccessibilityService() {
                 !webInfo.extractedHost.isNullOrBlank()
 
             if (isBrowserOrWeb) {
-                // Native Google Search is never inspected: typing/searching must not trigger blocking.
-                // A genuine embedded web page is still checked by its actual hostname.
+                // Native Google Search is handled above; genuine embedded web pages are checked below.
                 if (isGoogleApp && !webInfo.isCustomTabOrWebView) continue
 
                 // While the user is actively typing in the browser address bar, avoid premature
@@ -1689,28 +1737,43 @@ class FreedomAccessibilityService : AccessibilityService() {
                 }
                 val rawUrl = webInfo.rawUrlWithQuery ?: webInfo.extractedFullUrl
                 val extractedHost = webInfo.extractedHost
-                val fullUrl = webInfo.extractedFullUrl ?: rawUrl
 
-                // Force SafeSearch for supported browser search engines at all times.
-                // YouTube is not in the provider rules and is governed only by Study Mode.
-                if (contentConfig.safeSearchEnabled && !rawUrl.isNullOrBlank()) {
-                    when (val safeDecision = SafeSearchEngine.evaluateUrl(
-                        rawUrl = rawUrl,
-                        config = contentConfig,
-                        strictMode = true,
-                        rules = container.fastStore.getSafeSearchRules()
-                    )) {
-                        is SafeSearchEngine.Decision.EnforceRedirect -> {
-                            if (!shouldThrottle("safesearch:$pkg", 1_400L)) {
+                // Unified always-on WebPolicyEngine evaluation:
+                // allowlist (after redirect/SafeSearch) -> custom blocked -> always-on ADULT ->
+                // OTT/piracy -> redirect targets -> SafeSearch / emergency image-search block.
+                if (!rawUrl.isNullOrBlank()) {
+                    val customBlocked = container.fastStore.readSnapshot().customBlockedDomains
+                    val webDecision = container.webPolicyEngine.evaluate(
+                        WebPolicyRequest(
+                            rawUrlOrText = rawUrl,
+                            sourcePackage = pkg,
+                            isCustomTabOrWebView = webInfo.isCustomTabOrWebView,
+                            isSessionActive = false,
+                            isStrictMode = strictMode,
+                            emergencyImageSearchBlock = emergencyImageSearchBlock,
+                            allowedWebPatterns = allowedWebPatterns,
+                            customBlockedDomains = customBlocked,
+                            alwaysOnCategories = setOf(WebsiteCategory.ADULT)
+                        )
+                    )
+                    when (webDecision) {
+                        is WebPolicyDecision.SafeSearchRedirect -> {
+                            val nowE = SystemClock.elapsedRealtime()
+                            if (!shouldSuppressSafeSearchRedirect(pkg, webDecision.enforcedUrl, nowE) &&
+                                !shouldThrottle("safesearch:$pkg", 1_400L)
+                            ) {
                                 val safeIntent = Intent(
                                     Intent.ACTION_VIEW,
-                                    Uri.parse(safeDecision.enforcedUrl)
-                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    Uri.parse(webDecision.enforcedUrl)
+                                ).apply {
+                                    setPackage(pkg)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
                                 if (runCatching { startActivity(safeIntent) }.isFailure) {
                                     enforceContentProtectionEviction(
                                         blockedPackage = pkg,
                                         navigateHome = true,
-                                        reason = "SafeSearch could not be enforced for ${safeDecision.providerName}",
+                                        reason = "SafeSearch could not be enforced for ${webDecision.provider}",
                                         notificationText = "SafeSearch must remain enabled.",
                                         sessionId = sessionId
                                     )
@@ -1718,29 +1781,61 @@ class FreedomAccessibilityService : AccessibilityService() {
                             }
                             return
                         }
-                        is SafeSearchEngine.Decision.BlockSettingsTamper -> {
+                        is WebPolicyDecision.BlockSettingsTamper -> {
                             enforceContentProtectionEviction(
                                 blockedPackage = pkg,
                                 navigateHome = false,
-                                reason = safeDecision.reason,
+                                reason = webDecision.reason,
                                 notificationText = "SafeSearch settings are protected.",
                                 sessionId = sessionId
                             )
                             return
                         }
-                        is SafeSearchEngine.Decision.BlockImageSearch,
-                        is SafeSearchEngine.Decision.BlockUnverifiedSearchEngine,
-                        is SafeSearchEngine.Decision.Compliant,
-                        SafeSearchEngine.Decision.NotASearchUrl -> Unit
+                        is WebPolicyDecision.BlockImageSearch -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = false,
+                                reason = webDecision.reason,
+                                notificationText = "Accessibility Emergency Fallback: Image search is temporarily blocked until Private DNS recovers.",
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+                        is WebPolicyDecision.BlockUnverifiedSearchEngine -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = false,
+                                reason = "Unverified search engine blocked (${webDecision.host})",
+                                notificationText = "Accessibility Emergency Fallback: Search engine cannot enforce SafeSearch.",
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+                        is WebPolicyDecision.BlockDomain -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = true,
+                                reason = "Blocked website (${webDecision.reason}: ${webDecision.host})",
+                                notificationText = "${webDecision.host} is blocked by Smaranam protection.",
+                                sessionId = sessionId,
+                                isNativeThirdPartyApp = isGoogleApp
+                            )
+                            return
+                        }
+                        is WebPolicyDecision.BlockProhibitedMedia -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = true,
+                                reason = webDecision.reason,
+                                notificationText = "Prohibited media site blocked by Smaranam.",
+                                sessionId = sessionId,
+                                isNativeThirdPartyApp = isGoogleApp
+                            )
+                            return
+                        }
+                        WebPolicyDecision.Allow -> Unit
                     }
                 }
-
-                val isUserAllowlisted = !extractedHost.isNullOrBlank() &&
-                    DomainBlockMatcher.isAllowedByWebsiteAllowlist(
-                        extractedHost,
-                        fullUrl,
-                        allowedWebPatterns
-                    )
 
                 // B1. Direct YouTube Links & Mobile Web YouTube in Browsers / In-App WebViews (when Study Mode is ON)
                 if (contentConfig.youtubeStudyModeEnabled && !rawUrl.isNullOrBlank()) {
@@ -1801,9 +1896,6 @@ class FreedomAccessibilityService : AccessibilityService() {
                 }
 
                 // B4. Browser/WebView URL enforcement (hostname and explicit path rules only).
-                //     Anti-bounce guard: ONLY skip DOM eviction on genuine empty browser chrome
-                //     (New Tab, History, Bookmarks, Downloads) with NO active scrolled WebView.
-                //     Never skip when a browser merely auto-hid its URL bar while scrolling a webpage!
                 val shouldSkipIdleBrowserChrome = isKnownBrowserOrGoogle &&
                     !isGoogleApp &&
                     extractedHost.isNullOrBlank() &&
@@ -1811,19 +1903,21 @@ class FreedomAccessibilityService : AccessibilityService() {
                 if (shouldSkipIdleBrowserChrome) {
                     continue
                 }
-                // Mobile-web YouTube Study Mode check when browsing m.youtube.com/youtube.com in a browser
+                // Mobile-web YouTube Study Mode check when browsing m.youtube.com/youtube.com in a browser.
+                // Require canonical channel ID or @handle attribution in the top header snippets (avoiding
+                // sidebar/comment mentions approving an unrelated watch page).
                 if (contentConfig.youtubeStudyModeEnabled &&
                     !extractedHost.isNullOrBlank() &&
                     (extractedHost == "youtube.com" || extractedHost.endsWith(".youtube.com"))
                 ) {
-                val pageSnippets = BrowserUrlExtractor.collectCombinedContentEvidence(
-                    root = root,
-                    displayWidth = screenWidth,
-                    displayHeight = screenHeight,
-                    maxPageSnippets = 44,
-                    maxCards = 18,
-                    maxTotalEvidence = 64
-                ).mergedEvidence
+                    val pageSnippets = BrowserUrlExtractor.collectCombinedContentEvidence(
+                        root = root,
+                        displayWidth = screenWidth,
+                        displayHeight = screenHeight,
+                        maxPageSnippets = 44,
+                        maxCards = 18,
+                        maxTotalEvidence = 64
+                    ).mergedEvidence
 
                     val isLiveLikePage = pageSnippets.any { s ->
                         YouTubeAccessibilityInspector.isLivePlayerIndicator("", s, s)
@@ -1845,15 +1939,22 @@ class FreedomAccessibilityService : AccessibilityService() {
                     }
                     if (isWatchLikePage) {
                         val approved = container.fastStore.readApprovedChannelsSnapshot()
-                        val anyApprovedMatch = pageSnippets.any { s ->
+                        val headerSnippets = pageSnippets.take(16)
+                        val headerApprovedMatch = headerSnippets.any { s ->
                             val (_, canonicalCid) = YouTubeAccessibilityInspector.extractCanonicalIdsFromText(s)
-                            approved.matchesAttribution(
-                                channelId = canonicalCid,
-                                handle = YouTubeStudyEngine.normalizeHandle(s),
-                                channelTitle = s
-                            )
+                            val trimmed = s.trim()
+                            val hasHandle = trimmed.startsWith("@") && trimmed.length in 2..64
+                            if (canonicalCid == null && !hasHandle) {
+                                false
+                            } else {
+                                approved.matchesAttribution(
+                                    channelId = canonicalCid,
+                                    handle = if (hasHandle) YouTubeStudyEngine.normalizeHandle(trimmed) else null,
+                                    channelTitle = null
+                                )
+                            }
                         }
-                        if (!anyApprovedMatch) {
+                        if (!headerApprovedMatch) {
                             enforceContentProtectionEviction(
                                 blockedPackage = pkg,
                                 navigateHome = false,
@@ -1869,41 +1970,6 @@ class FreedomAccessibilityService : AccessibilityService() {
                         }
                     }
                 }
-
-                // Always-On Prohibited DRM/OTT, FMHY, Redirect & Piracy Mirror Enforcement
-                // (Netflix, Prime Video, Hotstar, amazon.*/gp/video, fmhy.*, github.com/fmhy,
-                //  reddit.com/r/FREEMEDIAHECKYEAH, OTT WebViews, & rotating piracy mirrors;
-                //  strictly preserves YouTube for approved study & Bhagavatam channels!)
-                if (!isUserAllowlisted) {
-                    val ottPiracyDecision = ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
-                        host = extractedHost,
-                        fullUrl = fullUrl ?: rawUrl,
-                    )
-                    if (ottPiracyDecision.shouldBlock) {
-                        if (!extractedHost.isNullOrBlank() &&
-                            ottPiracyDecision.blockType == ProhibitedOttAndPiracyPolicy.BlockType.PROHIBITED_PIRACY_WEB
-                        ) {
-                            val normHost = DomainBlockMatcher.normalizeDomain(extractedHost)
-                            if (normHost != null) {
-                                val hash64 = DomainBlockMatcher.fnv1a64(normHost)
-                                container.domainIndex.addAutoLearnedHash(WebsiteCategory.TV_VIDEO, hash64)
-                                serviceScope.launch {
-                                    container.repository.recordAutoLearnedDomainHash(hash64, WebsiteCategory.TV_VIDEO)
-                                }
-                            }
-                        }
-                        enforceContentProtectionEviction(
-                            blockedPackage = pkg,
-                            navigateHome = ottPiracyDecision.navigateHome,
-                            reason = ottPiracyDecision.reason,
-                            notificationText = ottPiracyDecision.notificationText,
-                            sessionId = sessionId,
-                            isNativeThirdPartyApp = isGoogleApp
-                        )
-                        return
-                    }
-                }
-
             } else {
                 // Native apps are governed by the user's explicit app blocklists and focus sessions.
                 // No AI, visual, semantic, or automatic in-app content scanning is performed.
@@ -2228,10 +2294,17 @@ class FreedomAccessibilityService : AccessibilityService() {
             subtitle = reason,
             durationMs = 340L
         )
-        performGlobalAction(GLOBAL_ACTION_HOME)
-        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
-        pauseEvictedMediaAudio()
-        scheduleBackgroundProcessKill(blockedPackage)
+        if (navigateHome) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+            pauseEvictedMediaAudio()
+            scheduleBackgroundProcessKill(blockedPackage)
+        } else {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            if (isNativeThirdPartyApp) {
+                FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+            }
+        }
 
         mainHandler.removeCallbacks(evictionFollowUpRecheckRunnable)
         mainHandler.postDelayed(evictionFollowUpRecheckRunnable, 280L)

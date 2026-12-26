@@ -51,7 +51,8 @@ object BlockDecisionEngine {
         val isUrlBarFocused: Boolean = false,
         val isPictureInPicture: Boolean = false,
         val isFloatingWindow: Boolean = false,
-        val isSplitScreenActive: Boolean = false
+        val isSplitScreenActive: Boolean = false,
+        val rawUrlWithQuery: String? = null
     ) {
         val isMultiWindowOrPip: Boolean
             get() = isPictureInPicture || isFloatingWindow || isSplitScreenActive
@@ -212,11 +213,11 @@ object BlockDecisionEngine {
             when (decision) {
                 is Decision.RequireSettingsWait -> return decision
                 is Decision.BlockApp -> {
-                    if (firstAppBlock == null ||
-                        decision.isSystemTamperLock ||
-                        decision.isPictureInPicture ||
-                        decision.isFloatingWindow
-                    ) {
+                    val prev = firstAppBlock
+                    val shouldReplace = prev == null ||
+                        (decision.isSystemTamperLock && !prev.isSystemTamperLock) ||
+                        (!prev.isSystemTamperLock && (decision.isPictureInPicture || decision.isFloatingWindow))
+                    if (shouldReplace) {
                         firstAppBlock = decision
                     }
                 }
@@ -385,7 +386,7 @@ object BlockDecisionEngine {
 
             val categoryMatch = domainIndex.containsDomain(
                 candidateHost = window.extractedHost,
-                activeCategories = snapshot.blockedWebCategories - WebsiteCategory.ADULT
+                activeCategories = snapshot.blockedWebCategories
             )
             if (categoryMatch != null) {
                 return Decision.BlockWebsite(

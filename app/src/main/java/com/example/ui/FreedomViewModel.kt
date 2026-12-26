@@ -73,6 +73,9 @@ data class FreedomUiState(
     val contentProtection: ContentProtectionConfig = ContentProtectionConfig(),
     val approvedYouTubeChannels: List<ApprovedYouTubeChannelEntity> = emptyList(),
     val detectedYouTubeClients: List<YouTubeClientProfile> = emptyList(),
+    val dnsStatus: com.example.protection.dns.DnsProtectionStatus? = null,
+    val lastDotDiagnostic: com.example.protection.dns.LocalDotProbeResult? = null,
+    val isRunningDotDiagnostic: Boolean = false,
 ) {
     val isSessionActive: Boolean
         get() = activeSession?.active == true
@@ -93,6 +96,8 @@ class FreedomViewModel(application: Application) : AndroidViewModel(application)
     private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(true)
     private val _permissions = MutableStateFlow(permissionChecker.check())
+    private val _lastDotDiagnostic = MutableStateFlow<com.example.protection.dns.LocalDotProbeResult?>(null)
+    private val _isRunningDotDiagnostic = MutableStateFlow(false)
 
     /**
      * Isolated 1-second countdown flow so live timer ticks ONLY recompose the
@@ -219,14 +224,23 @@ class FreedomViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private val dnsBundleFlow = combine(
+        container.protectionModeCoordinator.statusFlow,
+        _lastDotDiagnostic,
+        _isRunningDotDiagnostic
+    ) { status, diagnostic, running ->
+        Triple(status, diagnostic, running)
+    }
+
     val uiState: StateFlow<FreedomUiState> = combine(
-        coreDbFlow,
-        secondaryFlow,
-        prefsFlow,
+        combine(coreDbFlow, secondaryFlow, prefsFlow) { core, sec, prefs -> Triple(core, sec, prefs) },
         runtimeFlow,
-        contentProtectionFlow
-    ) { core, sec, prefs, runtime, cp ->
+        contentProtectionFlow,
+        dnsBundleFlow
+    ) { coreSecPrefs, runtime, cp, dns ->
+        val (core, sec, prefs) = coreSecPrefs
         val (apps, loading, perms) = runtime
+        val (dnsStatus, diagnostic, runningDiag) = dns
         val detectedClients = YouTubeClientRegistry.discoverInstalledClients(
             apps.map { it.packageName to it.label }
         )
@@ -254,6 +268,9 @@ class FreedomViewModel(application: Application) : AndroidViewModel(application)
             contentProtection = cp.config,
             approvedYouTubeChannels = cp.approvedChannels,
             detectedYouTubeClients = detectedClients,
+            dnsStatus = dnsStatus,
+            lastDotDiagnostic = diagnostic,
+            isRunningDotDiagnostic = runningDiag,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -513,6 +530,41 @@ class FreedomViewModel(application: Application) : AndroidViewModel(application)
     fun setFilterUpdateFrequency(freq: FilterUpdateFrequency) {
         repository.setFilterUpdateFrequency(freq)
         _filterUpdateFrequency.value = freq
+    }
+
+    fun refreshDnsStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.privateDnsStatusMonitor.refreshCurrentActiveNetwork()
+                container.protectionModeCoordinator.refreshNow()
+            }
+        }
+    }
+
+    fun runDotDiagnostic() {
+        if (_isRunningDotDiagnostic.value) return
+        _isRunningDotDiagnostic.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val probeResult = container.localDotBindProbe.runDiagnostic()
+                    for (probe in probeResult.providerProbeResults) {
+                        container.dnsUpstreamSelector.recordProbeResult(probe)
+                    }
+                    container.dotHealthMonitor.publishHealthSnapshot(
+                        container.dnsUpstreamSelector.currentHealthSnapshot()
+                    )
+                    container.protectionModeCoordinator.refreshNow()
+                    probeResult
+                }
+                _lastDotDiagnostic.value = result
+                _messages.tryEmit(result.summary)
+            } catch (t: Throwable) {
+                _messages.tryEmit("DoT diagnostic failed: ${t.message ?: t::class.java.simpleName}")
+            } finally {
+                _isRunningDotDiagnostic.value = false
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

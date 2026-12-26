@@ -905,7 +905,7 @@ private fun WebFilterCategoriesView(
                 }
             }
 
-            // User-selectable website categories (adult filtering is intentionally removed)
+            // User-selectable website categories (all 16 categories including Adult)
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
@@ -923,7 +923,7 @@ private fun WebFilterCategoriesView(
 
             item {
                 GlassCard(contentPadding = PaddingValues(vertical = 4.dp)) {
-                    val visibleCategories = WebsiteCategory.entries.filterNot { it == WebsiteCategory.ADULT }
+                    val visibleCategories = WebsiteCategory.entries
                     visibleCategories.forEachIndexed { idx, cat ->
                         val enabled = cat in selectedCategories
                         Row(

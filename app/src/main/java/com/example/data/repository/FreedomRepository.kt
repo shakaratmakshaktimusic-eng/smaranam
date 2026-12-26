@@ -107,6 +107,11 @@ class FreedomRepository(
                 val updated = active.copy(endElapsedRealtimeMs = newMonoEnd)
                 dao.updateSession(updated)
                 syncFastStoreForSession(updated)
+            } else {
+                // Wall deadline already passed before reboot; clear stale previous-boot monotonic end.
+                val expired = active.copy(endElapsedRealtimeMs = 0L)
+                dao.updateSession(expired)
+                syncFastStoreForSession(expired)
             }
         }
         reconcileSessionState()
@@ -439,9 +444,14 @@ class FreedomRepository(
 
             var active = dao.getActiveSession()
             if (active != null) {
-                val wallExpired = nowWall >= active.endWallMs
-                val monoExpired = active.endElapsedRealtimeMs <= 0L || nowMono >= active.endElapsedRealtimeMs
-                if (wallExpired && monoExpired) {
+                val shouldExpire = shouldExpireSessionOnReconcile(
+                    startWallMs = active.startWallMs,
+                    endWallMs = active.endWallMs,
+                    endElapsedRealtimeMs = active.endElapsedRealtimeMs,
+                    nowWallMs = nowWall,
+                    nowElapsedRealtimeMs = nowMono
+                )
+                if (shouldExpire) {
                     val plannedMinutes = ((active.endWallMs - active.startWallMs) / 60_000L).toInt().coerceAtLeast(1)
                     dao.updateSession(active.copy(active = false, completedNormally = true))
                     onSessionCompleted?.invoke(plannedMinutes, active.strictMode, active.blockedAttemptsCount)
@@ -636,7 +646,10 @@ class FreedomRepository(
     }
 
     fun getFilterUpdateFrequency(): FilterUpdateFrequency = fastStore.getFilterUpdateFrequency()
-    fun setFilterUpdateFrequency(freq: FilterUpdateFrequency) = fastStore.setFilterUpdateFrequency(freq)
+    fun setFilterUpdateFrequency(freq: FilterUpdateFrequency) {
+        fastStore.setFilterUpdateFrequency(freq)
+        com.example.protection.coordinator.FilterListSyncJobService.schedule(context, freq)
+    }
 
     suspend fun recordBlockEvent(
         sessionId: Long,
@@ -1048,6 +1061,32 @@ class FreedomRepository(
             )
         }
         return StrictModePolicy.GuardResult.Permitted to summary
+    }
+
+    companion object {
+        /**
+         * Determines whether an active focus session should expire during reconciliation.
+         *
+         * Preserves anti-clock-tamper protection (setting the wall clock forward within the same boot
+         * will NOT expire the session while monotonic remaining <= planned duration), while fixing the
+         * reboot-stuck bug (after a reboot resets `elapsedRealtime()`, `remainingMonoMs` exceeds
+         * `plannedDurationMs` or `endElapsedRealtimeMs` was cleared to 0 by `onDeviceBooted()`).
+         */
+        fun shouldExpireSessionOnReconcile(
+            startWallMs: Long,
+            endWallMs: Long,
+            endElapsedRealtimeMs: Long,
+            nowWallMs: Long,
+            nowElapsedRealtimeMs: Long,
+            afterRebootOrReset: Boolean = false
+        ): Boolean {
+            if (nowWallMs < endWallMs) return false
+            if (afterRebootOrReset) return true
+            if (endElapsedRealtimeMs <= 0L || nowElapsedRealtimeMs >= endElapsedRealtimeMs) return true
+            val plannedDurationMs = (endWallMs - startWallMs).coerceAtLeast(0L)
+            val remainingMonoMs = endElapsedRealtimeMs - nowElapsedRealtimeMs
+            return remainingMonoMs > plannedDurationMs
+        }
     }
 
 }

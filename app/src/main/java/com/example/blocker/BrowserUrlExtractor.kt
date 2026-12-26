@@ -2,6 +2,8 @@ package com.example.blocker
 
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.domain.DomainBlockMatcher
+import com.example.protection.web.WebUrlHelpers
+import java.util.Locale
 
 /**
  * Zero-VPN browser, Chrome Custom Tab, and embedded in-app WebView extractor.
@@ -75,15 +77,14 @@ object BrowserUrlExtractor {
         "url_view", "display_url", "toolbar_url", "webview_url", "title_url"
     )
 
-    private val RAW_URL_REGEX = Regex(
-        pattern = "(?:https?://)?[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+(?::\\d+)?(?:/[^\\s]*)?",
-        option = RegexOption.IGNORE_CASE
-    )
-
     const val GOOGLE_APP_PACKAGE = "com.google.android.googlequicksearchbox"
 
     private val GOOGLE_APP_SEARCH_BOX_IDS = listOf(
         "com.google.android.googlequicksearchbox:id/googleapp_search_box",
+        "com.google.android.googlequicksearchbox:id/googleapp_search_edit_text",
+        "com.google.android.googlequicksearchbox:id/googleapp_search_box_text",
+        "com.google.android.googlequicksearchbox:id/search_src_text",
+        "com.google.android.googlequicksearchbox:id/omnibox_text_field",
         "com.google.android.googlequicksearchbox:id/search_box",
         "com.google.android.googlequicksearchbox:id/search_plate",
         "com.google.android.googlequicksearchbox:id/query_header",
@@ -97,20 +98,36 @@ object BrowserUrlExtractor {
 
     fun isGoogleAppPackage(packageName: String): Boolean = packageName == GOOGLE_APP_PACKAGE
 
+    fun looksLikeWebContainerClass(windowClassName: String?): Boolean =
+        WebUrlHelpers.looksLikeWebContainerClass(windowClassName)
+
+    fun shouldSkipWindowInspection(
+        packageName: String,
+        windowClassName: String?,
+        dynamicBrowserPackages: Set<String> = emptySet(),
+        exemptPackages: Set<String> = emptySet(),
+        isWebViewLikelyActive: Boolean = false
+    ): Boolean = WebUrlHelpers.shouldSkipWindowInspection(
+        packageName = packageName,
+        windowClassName = windowClassName,
+        knownBrowserPackages = KNOWN_BROWSER_PACKAGES,
+        dynamicBrowserPackages = dynamicBrowserPackages,
+        googleAppPackage = GOOGLE_APP_PACKAGE,
+        exemptPackages = exemptPackages,
+        isWebViewLikelyActive = isWebViewLikelyActive
+    )
+
     fun inspectWindow(
         root: AccessibilityNodeInfo?,
         packageName: String,
         windowClassName: String?,
-        dynamicBrowserPackages: Set<String> = emptySet()
+        dynamicBrowserPackages: Set<String> = emptySet(),
+        maxNodes: Int = 140,
+        maxDepth: Int = 12,
+        maxChildren: Int = 18
     ): WebInspectionResult {
         val isKnownBrowser = isBrowserPackage(packageName, dynamicBrowserPackages)
-        val lowerClass = windowClassName?.lowercase().orEmpty()
-        val classLooksLikeWebContainer =
-            lowerClass.contains("customtab") ||
-                lowerClass.contains("webview") ||
-                lowerClass.contains("inappbrowser") ||
-                lowerClass.contains("browseractivity") ||
-                lowerClass.contains("linkpreview")
+        val classLooksLikeWebContainer = looksLikeWebContainerClass(windowClassName)
 
         if (root == null) {
             return WebInspectionResult(
@@ -127,100 +144,124 @@ object BrowserUrlExtractor {
             for (viewId in knownIds) {
                 val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull()
                 if (!nodes.isNullOrEmpty()) {
+                    var matchedResult: WebInspectionResult? = null
                     for (node in nodes) {
-                        if (node.isFocused) {
-                            anyUrlBarFocused = true
+                        if (node == null) continue
+                        if (matchedResult == null) {
+                            if (node.isFocused) {
+                                anyUrlBarFocused = true
+                            }
+                            val rawCandidate = node.text?.toString() ?: node.contentDescription?.toString()
+                            val extracted = DomainBlockMatcher.extractUrlFromUiText(rawCandidate)
+                            if (extracted != null) {
+                                matchedResult = WebInspectionResult(
+                                    extractedHost = extracted.host,
+                                    extractedFullUrl = extracted.fullNormalizedUrl,
+                                    rawUrlWithQuery = extractRawUrlWithQuery(rawCandidate),
+                                    isKnownBrowser = true,
+                                    isCustomTabOrWebView = classLooksLikeWebContainer,
+                                    isIncognitoOrPrivateMode = false,
+                                    isUrlBarFocused = node.isFocused
+                                )
+                            }
                         }
-                        val rawCandidate = node.text?.toString() ?: node.contentDescription?.toString()
-                        val extracted = DomainBlockMatcher.extractUrlFromUiText(rawCandidate)
-                        if (extracted != null) {
-                            return WebInspectionResult(
-                                extractedHost = extracted.host,
-                                extractedFullUrl = extracted.fullNormalizedUrl,
-                                rawUrlWithQuery = extractRawUrlWithQuery(rawCandidate),
-                                isKnownBrowser = true,
-                                isCustomTabOrWebView = classLooksLikeWebContainer,
-                                isIncognitoOrPrivateMode = false,
-                                isUrlBarFocused = node.isFocused
-                            )
-                        }
+                        if (node !== root) safeRecycle(node)
                     }
+                    if (matchedResult != null) return matchedResult
                 }
             }
         }
 
-        // 2. Bounded shallow scan for Chrome Custom Tabs, generic browsers, & embedded WebViews
+        // 2. Bounded scan for Chrome Custom Tabs, generic browsers, & embedded WebViews
         var hasWebViewNode = classLooksLikeWebContainer
         var foundUrl: DomainBlockMatcher.ExtractedUrl? = null
         var foundRawUrl: String? = null
+        var foundUrlFromBar = false
         var hasBrowserChromePageMarker = false
 
-        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-        queue.add(root to 0)
+        val isBrowserOrWebSuspected = isKnownBrowser || classLooksLikeWebContainer
+        val effectiveMaxNodes = if (isBrowserOrWebSuspected) maxNodes else maxNodes.coerceAtMost(48)
+        val effectiveMaxDepth = if (isBrowserOrWebSuspected) maxDepth else maxDepth.coerceAtMost(8)
+        val effectiveMaxChildren = if (isBrowserOrWebSuspected) maxChildren else maxChildren.coerceAtMost(10)
+        val editTextMaxDepth = if (isBrowserOrWebSuspected) 10 else 5
+
+        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Boolean>>()
+        queue.add(Triple(root, 0, classLooksLikeWebContainer))
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < 96) {
-            val (node, depth) = queue.removeFirst()
-            visited++
+        try {
+            while (queue.isNotEmpty() && visited < effectiveMaxNodes) {
+                val (node, depth, parentInWebView) = queue.removeFirst()
+                visited++
+                try {
+                    val cls = node.className?.toString().orEmpty()
+                    val viewId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+                    val isWebViewNode = cls.contains("WebView", ignoreCase = true) ||
+                        viewId.contains("webview") ||
+                        viewId.contains("compositor_view_holder")
+                    val inWebView = parentInWebView || isWebViewNode
+                    if (isWebViewNode) {
+                        hasWebViewNode = true
+                    }
 
-            val cls = node.className?.toString().orEmpty()
-            val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-
-            if (cls.contains("WebView", ignoreCase = true) ||
-                viewId.contains("webview") ||
-                viewId.contains("compositor_view_holder")
-            ) {
-                hasWebViewNode = true
-            }
-
-            if (isKnownBrowser && !hasBrowserChromePageMarker) {
-                val lowerText = node.text?.toString()?.trim()?.lowercase().orEmpty()
-                val lowerDesc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-                if (viewId.contains("ntp_content") ||
-                    viewId.contains("new_tab_page") ||
-                    viewId.contains("history_page") ||
-                    viewId.contains("bookmarks_page") ||
-                    viewId.contains("downloads_page") ||
-                    lowerText == "new tab" ||
-                    lowerText == "history" ||
-                    lowerText == "bookmarks" ||
-                    lowerText == "downloads" ||
-                    lowerDesc == "new tab"
-                ) {
-                    hasBrowserChromePageMarker = true
-                }
-            }
-
-            val isUrlBarCandidate = GENERIC_URL_VIEW_ID_SUFFIXES.any { viewId.contains(it) } ||
-                (isKnownBrowser && cls.contains("EditText", ignoreCase = true) && depth <= 5)
-            if (isUrlBarCandidate && node.isFocused) {
-                anyUrlBarFocused = true
-            }
-            if (foundUrl == null) {
-                if (isUrlBarCandidate || hasWebViewNode || isKnownBrowser) {
                     val txt = node.text?.toString()
                     val desc = node.contentDescription?.toString()
-                    val extracted = DomainBlockMatcher.extractUrlFromUiText(txt)
-                        ?: DomainBlockMatcher.extractUrlFromUiText(desc)
-                    if (extracted != null) {
-                        foundUrl = extracted
-                        foundRawUrl = extractRawUrlWithQuery(txt) ?: extractRawUrlWithQuery(desc)
-                        if (isUrlBarCandidate && node.isFocused) {
-                            anyUrlBarFocused = true
+
+                    if (isKnownBrowser && !hasBrowserChromePageMarker &&
+                        WebUrlHelpers.isBrowserChromePageMarker(
+                            viewId = viewId,
+                            text = txt,
+                            desc = desc,
+                            inWebView = inWebView,
+                            depth = depth
+                        )
+                    ) {
+                        hasBrowserChromePageMarker = true
+                    }
+
+                    val isUrlBarCandidate = GENERIC_URL_VIEW_ID_SUFFIXES.any { viewId.contains(it) } ||
+                        (isKnownBrowser && cls.contains("EditText", ignoreCase = true) && depth <= editTextMaxDepth)
+                    if (isUrlBarCandidate && node.isFocused) {
+                        anyUrlBarFocused = true
+                    }
+
+                    if (!foundUrlFromBar && (isUrlBarCandidate || foundUrl == null)) {
+                        if (isUrlBarCandidate || hasWebViewNode || isKnownBrowser) {
+                            val extracted = DomainBlockMatcher.extractUrlFromUiText(txt)
+                                ?: DomainBlockMatcher.extractUrlFromUiText(desc)
+                            if (extracted != null) {
+                                foundUrl = extracted
+                                foundRawUrl = extractRawUrlWithQuery(txt) ?: extractRawUrlWithQuery(desc)
+                                if (isUrlBarCandidate) {
+                                    foundUrlFromBar = true
+                                    if (node.isFocused) {
+                                        anyUrlBarFocused = true
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    // Only break early on a confirmed URL bar candidate so webpage text cannot shadow the real bar.
+                    if (foundUrlFromBar && (hasWebViewNode || isKnownBrowser)) {
+                        break
+                    }
+
+                    if (depth < effectiveMaxDepth && visited + queue.size < effectiveMaxNodes) {
+                        val remaining = (effectiveMaxNodes - visited - queue.size).coerceAtLeast(0)
+                        val childCount = node.childCount.coerceAtMost(effectiveMaxChildren).coerceAtMost(remaining)
+                        for (i in 0 until childCount) {
+                            node.getChild(i)?.let { queue.add(Triple(it, depth + 1, inWebView)) }
+                        }
+                    }
+                } finally {
+                    if (node !== root) safeRecycle(node)
                 }
             }
-
-            if (foundUrl != null && (hasWebViewNode || isKnownBrowser)) {
-                break
-            }
-
-            if (depth < 8) {
-                val childCount = node.childCount.coerceAtMost(14)
-                for (i in 0 until childCount) {
-                    node.getChild(i)?.let { queue.add(it to depth + 1) }
-                }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val (leftover, _, _) = queue.removeFirst()
+                if (leftover !== root) safeRecycle(leftover)
             }
         }
 
@@ -229,7 +270,7 @@ object BrowserUrlExtractor {
             hasBrowserChromePageMarker
 
         val googleQuery = if (isGoogleAppPackage(packageName)) {
-            extractGoogleAppSearchQuery(root)
+            extractGoogleAppSearchQuery(root, allowFocused = false)
         } else {
             null
         }
@@ -249,25 +290,68 @@ object BrowserUrlExtractor {
 
     /**
      * Extracts the active search query inside the native Google App (Search / Google Images / Lens)
-     * when no standard browser URL bar is present.
+     * when no standard browser URL bar is present. Inspects matched search-plate containers up to
+     * 2 child levels deep because container layouts often keep text in child TextView/EditText nodes.
      */
-    private fun extractGoogleAppSearchQuery(root: AccessibilityNodeInfo): String? {
+    fun extractGoogleAppSearchQuery(
+        root: AccessibilityNodeInfo?,
+        allowFocused: Boolean = false
+    ): String? {
+        if (root == null) return null
         for (viewId in GOOGLE_APP_SEARCH_BOX_IDS) {
             val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull()
-            if (!nodes.isNullOrEmpty()) {
-                for (n in nodes) {
-                    if (n.isFocused) continue // Avoid premature cut while user is mid-keystroke
-                    val t = n.text?.toString()?.trim().orEmpty()
-                    val low = t.lowercase()
-                    if (t.length in 2..140 &&
-                        low != "search" &&
-                        low != "search google" &&
-                        low != "search or type url" &&
-                        !low.startsWith("ask anything")
-                    ) {
-                        return t
+            if (nodes.isNullOrEmpty()) continue
+            var found: String? = null
+            for (n in nodes) {
+                if (n == null) continue
+                try {
+                    if (found == null) {
+                        found = findSanitizedQueryInSubtree(n, root, maxDepth = 2, allowFocused = allowFocused)
                     }
+                } finally {
+                    if (n !== root) safeRecycle(n)
                 }
+            }
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findSanitizedQueryInSubtree(
+        startNode: AccessibilityNodeInfo,
+        root: AccessibilityNodeInfo,
+        maxDepth: Int,
+        allowFocused: Boolean
+    ): String? {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(startNode to 0)
+        var scanned = 0
+        try {
+            while (queue.isNotEmpty() && scanned < 12) {
+                val (curr, depth) = queue.removeFirst()
+                scanned++
+                try {
+                    if (!allowFocused && curr.isFocused) {
+                        // Skip focused input to avoid mid-keystroke truncation, still inspect unfocused siblings.
+                    } else {
+                        val candidate = WebUrlHelpers.sanitizeGoogleAppQueryCandidate(curr.text?.toString())
+                            ?: WebUrlHelpers.sanitizeGoogleAppQueryCandidate(curr.contentDescription?.toString())
+                        if (candidate != null) return candidate
+                    }
+                    if (depth < maxDepth && scanned + queue.size < 12) {
+                        val count = curr.childCount.coerceAtMost(6)
+                        for (i in 0 until count) {
+                            curr.getChild(i)?.let { queue.add(it to depth + 1) }
+                        }
+                    }
+                } finally {
+                    if (curr !== startNode && curr !== root) safeRecycle(curr)
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val (leftover, _) = queue.removeFirst()
+                if (leftover !== startNode && leftover !== root) safeRecycle(leftover)
             }
         }
         return null
@@ -276,10 +360,8 @@ object BrowserUrlExtractor {
     /**
      * Extracts raw URL preserving query parameters in memory (e.g. `safe=active`, `tbm=isch`, `v=...`).
      */
-    fun extractRawUrlWithQuery(rawText: String?): String? {
-        if (rawText.isNullOrBlank()) return null
-        return RAW_URL_REGEX.find(rawText.trim())?.value
-    }
+    fun extractRawUrlWithQuery(rawText: String?): String? =
+        WebUrlHelpers.extractRawUrlWithQuery(rawText)
 
     private val SHORT_IMPORTANT_TOKENS = setOf("r", "a", "x", "18", "18+", "nc-17", "tv-ma")
 
@@ -402,8 +484,9 @@ object BrowserUrlExtractor {
                 extractTextAndDescription(node, pageSnippets, maxPageSnippets)
             }
 
-            if (depth < 16) {
-                val childCount = node.childCount.coerceAtMost(16)
+            if (depth < 16 && visited + queue.size < 240) {
+                val remaining = (240 - visited - queue.size).coerceAtLeast(0)
+                val childCount = node.childCount.coerceAtMost(16).coerceAtMost(remaining)
                 for (i in 0 until childCount) {
                     node.getChild(i)?.let { queue.add(it to depth + 1) }
                 }
@@ -442,8 +525,9 @@ object BrowserUrlExtractor {
 
             extractTextAndDescription(node, snippets, maxSnippets)
 
-            if (depth < 16 && snippets.size < maxSnippets) {
-                val childCount = node.childCount.coerceAtMost(16)
+            if (depth < 16 && snippets.size < maxSnippets && visited + queue.size < 220) {
+                val remaining = (220 - visited - queue.size).coerceAtLeast(0)
+                val childCount = node.childCount.coerceAtMost(16).coerceAtMost(remaining)
                 for (i in 0 until childCount) {
                     node.getChild(i)?.let { queue.add(it to depth + 1) }
                 }
@@ -492,8 +576,9 @@ object BrowserUrlExtractor {
                 }
             }
 
-            if (depth < 8 && out.size < maxCards) {
-                val count = node.childCount.coerceAtMost(10)
+            if (depth < 8 && out.size < maxCards && visited + queue.size < 110) {
+                val remaining = (110 - visited - queue.size).coerceAtLeast(0)
+                val count = node.childCount.coerceAtMost(10).coerceAtMost(remaining)
                 for (i in 0 until count) {
                     node.getChild(i)?.let { queue.add(it to depth + 1) }
                 }
@@ -510,44 +595,15 @@ object BrowserUrlExtractor {
     fun isGoogleImagesOrMediaPreview(
         rawUrl: String?,
         visibleSnippets: List<String>,
-        isGoogleApp: Boolean
+        @Suppress("UNUSED_PARAMETER") isGoogleApp: Boolean
     ): Boolean {
-        val lowerUrl = rawUrl?.lowercase().orEmpty()
-        if (lowerUrl.isNotBlank()) {
-            if (lowerUrl.contains("tbm=isch") ||
-                lowerUrl.contains("udm=2") ||
-                lowerUrl.contains("/imgres") ||
-                lowerUrl.contains("/imghp") ||
-                lowerUrl.contains("images.google.") ||
-                lowerUrl.contains("/images/search") ||
-                lowerUrl.contains("iax=images") ||
-                lowerUrl.contains("wiki/file:") ||
-                lowerUrl.endsWith(".png") ||
-                lowerUrl.endsWith(".jpg") ||
-                lowerUrl.endsWith(".jpeg") ||
-                lowerUrl.endsWith(".webp") ||
-                lowerUrl.endsWith(".gif")
-            ) {
-                return true
-            }
+        if (WebUrlHelpers.isImageSearchUrl(rawUrl, includeDirectImageExtensions = true)) {
+            return true
         }
-        val joined = visibleSnippets.take(20).joinToString(" ").lowercase()
-        if (joined.contains("images may be subject to copyright") ||
+        val joined = visibleSnippets.take(20).joinToString(" ").lowercase(Locale.ROOT)
+        return joined.contains("images may be subject to copyright") ||
             joined.contains("related images") ||
-            joined.contains("view image") ||
-            joined.contains("visual matches") ||
-            joined.contains("google lens") ||
-            joined.contains("original file")
-        ) {
-            return true
-        }
-        if (isGoogleApp &&
-            (visibleSnippets.any { it.equals("Images", ignoreCase = true) } &&
-                (joined.contains("visit") || joined.contains("share") || joined.contains("save")))
-        ) {
-            return true
-        }
-        return false
+            joined.contains("visual matches")
     }
 
     private fun extractTextAndDescription(
@@ -557,14 +613,14 @@ object BrowserUrlExtractor {
     ) {
         if (out.size >= limit) return
         val text = node.text?.toString()?.trim()
-        if (!text.isNullOrEmpty() && (text.length >= 2 || text.lowercase() in SHORT_IMPORTANT_TOKENS)) {
+        if (!text.isNullOrEmpty() && (text.length >= 2 || text.lowercase(Locale.ROOT) in SHORT_IMPORTANT_TOKENS)) {
             out.add(text.take(240))
         }
         if (out.size >= limit) return
         val desc = node.contentDescription?.toString()?.trim()
         if (!desc.isNullOrEmpty() &&
             !desc.equals(text, ignoreCase = true) &&
-            (desc.length >= 2 || desc.lowercase() in SHORT_IMPORTANT_TOKENS)
+            (desc.length >= 2 || desc.lowercase(Locale.ROOT) in SHORT_IMPORTANT_TOKENS)
         ) {
             out.add(desc.take(240))
         }
@@ -572,17 +628,37 @@ object BrowserUrlExtractor {
 
     private fun collectSmallNodeText(node: AccessibilityNodeInfo, limit: Int): List<String> {
         val result = ArrayList<String>(limit)
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.add(node)
+        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        stack.add(node to 0)
         var scanned = 0
-        while (stack.isNotEmpty() && result.size < limit && scanned < 18) {
-            val curr = stack.removeFirst()
-            scanned++
-            extractTextAndDescription(curr, result, limit)
-            for (i in 0 until curr.childCount.coerceAtMost(6)) {
-                curr.getChild(i)?.let { stack.add(it) }
+        try {
+            while (stack.isNotEmpty() && result.size < limit && scanned < 18) {
+                val (curr, depth) = stack.removeFirst()
+                scanned++
+                try {
+                    extractTextAndDescription(curr, result, limit)
+                    if (depth < 4 && scanned + stack.size < 18) {
+                        val remaining = (18 - scanned - stack.size).coerceAtLeast(0)
+                        val count = curr.childCount.coerceAtMost(6).coerceAtMost(remaining)
+                        for (i in 0 until count) {
+                            curr.getChild(i)?.let { stack.add(it to depth + 1) }
+                        }
+                    }
+                } finally {
+                    if (curr !== node) safeRecycle(curr)
+                }
+            }
+        } finally {
+            while (stack.isNotEmpty()) {
+                val (leftover, _) = stack.removeFirst()
+                if (leftover !== node) safeRecycle(leftover)
             }
         }
         return result
+    }
+
+    @Suppress("DEPRECATION")
+    private fun safeRecycle(node: AccessibilityNodeInfo) {
+        runCatching { node.recycle() }
     }
 }

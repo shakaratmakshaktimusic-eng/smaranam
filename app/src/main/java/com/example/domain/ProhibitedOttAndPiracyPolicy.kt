@@ -1,5 +1,8 @@
 package com.example.domain
 
+import com.example.protection.web.WebUrlHelpers
+import java.util.Locale
+
 /**
  * Deterministic, 100% offline Always-On enforcement policy for prohibited DRM/OTT movie
  * streaming platforms and piracy/free-streaming destinations (including FMHY & rotating mirrors).
@@ -10,11 +13,15 @@ package com.example.domain
  *    `github.com/fmhy`, `reddit.com/r/FREEMEDIAHECKYEAH`), redirect targets, and embedded WebViews.
  *  - Strictly PRESERVES YouTube (`youtube.com`, `youtu.be`, Official YouTube, Morphe, ReVanced,
  *    NewPipe, LibreTube) for legitimate educational, study, and Srimad Bhagavatam content under
- *    YouTube Study Mode.
+ *    YouTube Study Mode (while still inspecting outbound `youtube.com/redirect?q=...` links).
  *  - Strictly PRESERVES ordinary Amazon shopping (`amazon.in`, `amazon.com`) unless navigating
  *    into Prime Video / miniTV paths.
  */
 object ProhibitedOttAndPiracyPolicy {
+
+    const val MAX_REDIRECT_DEPTH = 3
+    const val MAX_DECODE_PASSES = 5
+    const val MAX_REDIRECT_TARGETS_PER_URL = 16
 
     enum class BlockType {
         NONE,
@@ -34,6 +41,7 @@ object ProhibitedOttAndPiracyPolicy {
     )
 
     // Prohibited native DRM/OTT movie/series apps (FLAG_SECURE Widevine players)
+    // Note: com.mxtech.videoplayer.{ad,pro} intentionally retained in M1 pending M3/user confirmation.
     val PROHIBITED_OTT_APP_PACKAGES: Set<String> = setOf(
         "com.netflix.mediaclient",
         "com.netflix.ninja",
@@ -83,7 +91,7 @@ object ProhibitedOttAndPiracyPolicy {
     )
 
     // Prohibited DRM/OTT web domains (explicitly excludes youtube.com / youtu.be)
-    private val PROHIBITED_OTT_DOMAINS: Set<String> = setOf(
+    private val PROHIBITED_OTT_DOMAINS: HashSet<String> = hashSetOf(
         "netflix.com",
         "nflxext.com",
         "nflxvideo.net",
@@ -110,7 +118,7 @@ object ProhibitedOttAndPiracyPolicy {
     )
 
     // Direct piracy directory / FMHY & mirror domains
-    private val PROHIBITED_PIRACY_DOMAINS: Set<String> = setOf(
+    private val PROHIBITED_PIRACY_DOMAINS: HashSet<String> = hashSetOf(
         "fmhy.net",
         "fmhy.pages.dev",
         "fmhy.xyz",
@@ -150,29 +158,44 @@ object ProhibitedOttAndPiracyPolicy {
         "yts.mx"
     )
 
-    // Path-specific OTT/piracy hubs hosted on otherwise general-purpose domains
-    private val GENERAL_HOST_BLOCKED_PATHS: List<Pair<String, List<String>>> = listOf(
-        "amazon.com" to listOf("/gp/video", "/amazon-video", "/prime-video", "/minitv", "/salp/"),
-        "amazon.in" to listOf("/gp/video", "/amazon-video", "/prime-video", "/minitv", "/salp/"),
-        "amazon.co.uk" to listOf("/gp/video", "/amazon-video", "/prime-video"),
-        "github.com" to listOf("/fmhy", "/freemediaheckyeah", "/megathread", "/cloudstream"),
-        "gitlab.com" to listOf("/fmhy", "/freemediaheckyeah"),
-        "reddit.com" to listOf("/r/freemediaheckyeah", "/r/fmhy", "/r/piracy", "/r/piratedmovies", "/r/megathread"),
-        "old.reddit.com" to listOf("/r/freemediaheckyeah", "/r/fmhy", "/r/piracy"),
-        "rentry.co" to listOf("/megathread", "/fmhy", "/piracy"),
-        "rentry.org" to listOf("/megathread", "/fmhy", "/piracy")
+    private val AMAZON_VIDEO_PATH_REGEXES: List<Regex> = listOf(
+        Regex("^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:gp/(?:aw/)?video|amazon-video|prime-video|minitv)(?:/|$)"),
+        Regex("^/salp/(?:video|prime)(?:/|$)")
     )
 
-    // Embedded WebView / in-app browser signatures when no URL bar is exposed
-    private val OTT_WEBVIEW_BRAND_MARKERS: List<String> = listOf(
-        "netflix", "prime video", "amazon prime video", "disney+ hotstar", "disney+",
-        "jiohotstar", "jiocinema", "hbo max", "sonyliv", "zee5", "ullu originals", "altbalaji"
+    private val REDDIT_PIRACY_PATH_REGEXES: List<Regex> = listOf(
+        Regex("^/r/(?:freemediaheckyeah|fmhy|piracy|piratedmovies|megathread)(?:/|$)")
     )
 
-    private val OTT_WEBVIEW_PLAYER_CUES: List<String> = listOf(
-        "who's watching", "whos watching", "sign in to netflix", "unlimited movies, tv shows",
-        "watch now", "start watching", "continue watching", "episodes & more",
-        "seasons", "web series", "subscribe to watch", "watch free movies"
+    private val RENTRY_PIRACY_PATH_REGEXES: List<Regex> = listOf(
+        Regex("^/(?:megathread|fmhy|piracy)(?:/|$)")
+    )
+
+    // Segment-anchored regex rules keyed by base domain (matched via forEachParentDomain;
+    // removes shadowed old.reddit.com entry since reddit.com covers all subdomains).
+    private val GENERAL_HOST_BLOCKED_PATHS: Map<String, List<Regex>> = mapOf(
+        "amazon.com" to AMAZON_VIDEO_PATH_REGEXES,
+        "amazon.in" to AMAZON_VIDEO_PATH_REGEXES,
+        "amazon.co.uk" to listOf(
+            Regex("^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:gp/(?:aw/)?video|amazon-video|prime-video)(?:/|$)")
+        ),
+        "github.com" to listOf(
+            Regex("^/fmhy(?:/|$)"),
+            Regex("^/freemediaheckyeah(?:/|$)"),
+            Regex("^/(?:fmhy|freemediaheckyeah|piracy)/megathread(?:/|$)"),
+            Regex("^/(?:recloudstream|lagradost)/cloudstream3?(?:/|$)"),
+            Regex("^/cloudstream(?:/|$)")
+        ),
+        "gitlab.com" to listOf(
+            Regex("^/(?:fmhy|freemediaheckyeah)(?:/|$)")
+        ),
+        "reddit.com" to REDDIT_PIRACY_PATH_REGEXES,
+        "rentry.co" to RENTRY_PIRACY_PATH_REGEXES,
+        "rentry.org" to RENTRY_PIRACY_PATH_REGEXES
+    )
+
+    private val BASE_REDIRECT_KEYS: Set<String> = setOf(
+        "url", "u", "target", "redirect", "redirect_url", "dest", "destination", "to", "continue"
     )
 
     /**
@@ -180,7 +203,7 @@ object ProhibitedOttAndPiracyPolicy {
      * Strictly preserves all YouTube clients (Official, Morphe, ReVanced, NewPipe, LibreTube).
      */
     fun evaluateNativePackage(packageName: String, appLabel: String? = null): OttPiracyDecision {
-        val pkg = packageName.lowercase().trim()
+        val pkg = packageName.lowercase(Locale.ROOT).trim()
         if (pkg.isEmpty()) return OttPiracyDecision(false)
         if (YouTubeClientRegistry.identifyClient(pkg, appLabel) != null) {
             return OttPiracyDecision(false)
@@ -207,16 +230,15 @@ object ProhibitedOttAndPiracyPolicy {
     }
 
     /**
-     * Website-only policy. Only the hostname and path before query/fragment are evaluated.
-     * Search queries, visible text, titles, cards and page contents are never inspected.
+     * Non-recursive host + decoded/normalized path + MatureMediaCatalog check.
+     * Used by `WebPolicyEngine` so redirect recursion lives in one unified place without duplication.
      */
-    fun evaluateWebOrWebView(
+    fun evaluateHostAndPath(
         host: String?,
         fullUrl: String?,
-        @Suppress("UNUSED_PARAMETER") visibleSnippets: List<String> = emptyList(),
-        @Suppress("UNUSED_PARAMETER") isCustomTabOrWebView: Boolean = false
+        isRedirectTarget: Boolean = false
     ): OttPiracyDecision {
-        val normHost = host?.let { DomainBlockMatcher.normalizeDomain(it) }?.lowercase().orEmpty()
+        val normHost = host?.let { DomainBlockMatcher.normalizeDomain(it) }.orEmpty()
         if (normHost.isBlank() || isPreservedYouTubeHost(normHost)) return OttPiracyDecision(false)
 
         if (matchesDomainSet(normHost, PROHIBITED_OTT_DOMAINS)) {
@@ -224,7 +246,11 @@ object ProhibitedOttAndPiracyPolicy {
                 shouldBlock = true,
                 blockType = BlockType.PROHIBITED_OTT_WEB,
                 navigateHome = false,
-                reason = "Prohibited OTT/DRM streaming domain blocked ($normHost)",
+                reason = if (isRedirectTarget) {
+                    "Redirect to prohibited OTT/DRM destination blocked ($normHost)"
+                } else {
+                    "Prohibited OTT/DRM streaming domain blocked ($normHost)"
+                },
                 notificationText = "OTT streaming site blocked by Smaranam."
             )
         }
@@ -234,45 +260,53 @@ object ProhibitedOttAndPiracyPolicy {
                 shouldBlock = true,
                 blockType = BlockType.PROHIBITED_PIRACY_WEB,
                 navigateHome = false,
-                reason = "Prohibited piracy or FMHY destination blocked ($normHost)",
+                reason = if (isRedirectTarget) {
+                    "Redirect to prohibited piracy destination blocked ($normHost)"
+                } else {
+                    "Prohibited piracy or FMHY destination blocked ($normHost)"
+                },
                 notificationText = "Piracy or streaming aggregator site blocked by Smaranam."
             )
         }
 
-        val pathOnly = fullUrl?.substringBefore('?')?.substringBefore('#')?.lowercase().orEmpty()
-        for ((baseHost, paths) in GENERAL_HOST_BLOCKED_PATHS) {
-            if (normHost == baseHost || normHost.endsWith(".$baseHost")) {
-                if (paths.any { pathOnly.contains(it) }) {
-                    val isAmazonVideo = baseHost.startsWith("amazon.")
-                    return OttPiracyDecision(
-                        shouldBlock = true,
-                        blockType = if (isAmazonVideo) BlockType.PROHIBITED_OTT_WEB else BlockType.PROHIBITED_PIRACY_WEB,
-                        navigateHome = false,
-                        reason = if (isAmazonVideo) {
-                            "Amazon Prime Video / miniTV path blocked ($normHost)"
-                        } else {
-                            "FMHY or piracy directory path blocked ($normHost)"
-                        },
-                        notificationText = if (isAmazonVideo) {
-                            "OTT streaming platform blocked by Smaranam."
-                        } else {
-                            "Piracy directory blocked by Smaranam."
-                        }
-                    )
+        val normalizedPath = WebUrlHelpers.normalizeUrlPath(
+            rawUrlOrPath = fullUrl.orEmpty().ifBlank { "/" },
+            maxDecodePasses = MAX_DECODE_PASSES,
+            lowercase = true
+        )
+
+        var matchedBaseHost: String? = null
+        DomainBlockMatcher.forEachParentDomain(normHost) { candidate ->
+            if (matchedBaseHost == null) {
+                val regexes = GENERAL_HOST_BLOCKED_PATHS[candidate]
+                if (regexes != null && regexes.any { it.containsMatchIn(normalizedPath) }) {
+                    matchedBaseHost = candidate
                 }
             }
         }
-
-        // Inspect only explicit URL-valued redirect parameters. Ordinary search terms and
-        // arbitrary query text are never classified or blocked.
-        val redirectTarget = extractRedirectTarget(normHost, fullUrl)
-        if (redirectTarget != null) {
-            evaluateRedirectTarget(redirectTarget)?.let { return it }
+        val baseHost = matchedBaseHost
+        if (baseHost != null) {
+            val isAmazonVideo = baseHost.startsWith("amazon.")
+            return OttPiracyDecision(
+                shouldBlock = true,
+                blockType = if (isAmazonVideo) BlockType.PROHIBITED_OTT_WEB else BlockType.PROHIBITED_PIRACY_WEB,
+                navigateHome = false,
+                reason = when {
+                    isRedirectTarget -> "Redirect to prohibited destination path blocked ($normHost)"
+                    isAmazonVideo -> "Amazon Prime Video / miniTV path blocked ($normHost)"
+                    else -> "FMHY or piracy directory path blocked ($normHost)"
+                },
+                notificationText = if (isAmazonVideo) {
+                    "OTT streaming platform blocked by Smaranam."
+                } else {
+                    "Piracy directory blocked by Smaranam."
+                }
+            )
         }
 
         val piracyScore = MatureMediaCatalog.scorePiracyOrUnmoderatedMediaSite(
             host = normHost,
-            fullUrl = pathOnly,
+            fullUrl = normalizedPath,
             visibleTextSnippets = emptyList()
         )
         if (piracyScore >= 6) {
@@ -280,70 +314,150 @@ object ProhibitedOttAndPiracyPolicy {
                 shouldBlock = true,
                 blockType = BlockType.PROHIBITED_PIRACY_WEB,
                 navigateHome = false,
-                reason = "Prohibited piracy website blocked ($normHost)",
+                reason = if (isRedirectTarget) {
+                    "Redirect to prohibited piracy website blocked ($normHost)"
+                } else {
+                    "Prohibited piracy website blocked ($normHost)"
+                },
                 notificationText = "Piracy website blocked by Smaranam."
             )
         }
         return OttPiracyDecision(false)
     }
 
-    private fun extractRedirectTarget(normalizedHost: String, fullUrl: String?): String? {
-        val query = fullUrl?.substringAfter('?', "")?.substringBefore('#').orEmpty()
-        if (query.isBlank()) return null
-        val requestPath = fullUrl?.let { runCatching { java.net.URI(it).rawPath.orEmpty() }.getOrDefault("") }.orEmpty()
-        val googleRedirect = matchesDomainSet(normalizedHost, setOf("google.com")) && requestPath == "/url"
-        val redirectKeys = setOf("url", "u", "target", "redirect", "redirect_url", "dest", "destination", "to", "continue") +
-            if (googleRedirect) setOf("q") else emptySet()
-        for (pair in query.split('&')) {
-            val rawKey = pair.substringBefore('=')
-            val key = decodeQueryValue(rawKey).lowercase()
-            if (key !in redirectKeys || !pair.contains('=')) continue
-            var value = decodeQueryValue(pair.substringAfter('='))
-            repeat(2) { value = decodeQueryValue(value) }
-            if (value.startsWith("https://", ignoreCase = true) || value.startsWith("http://", ignoreCase = true)) {
-                return value
-            }
-        }
-        return null
-    }
+    /**
+     * Website-only policy with bounded depth-3 recursive redirect inspection and cycle guard.
+     * Search queries, visible text, titles, cards and page contents are never inspected
+     * (except `q=` strictly on validated Google ccTLD `/url` and YouTube `/redirect`).
+     */
+    fun evaluateWebOrWebView(
+        host: String?,
+        fullUrl: String?,
+        @Suppress("UNUSED_PARAMETER") visibleSnippets: List<String> = emptyList(),
+        @Suppress("UNUSED_PARAMETER") isCustomTabOrWebView: Boolean = false
+    ): OttPiracyDecision = evaluateWebRecursive(
+        host = host,
+        fullUrl = fullUrl,
+        depth = 0,
+        visited = HashSet(4)
+    )
 
-    private fun decodeQueryValue(value: String): String =
-        runCatching { java.net.URLDecoder.decode(value, Charsets.UTF_8.name()) }.getOrDefault(value)
+    private fun evaluateWebRecursive(
+        host: String?,
+        fullUrl: String?,
+        depth: Int,
+        visited: MutableSet<String>
+    ): OttPiracyDecision {
+        if (depth > MAX_REDIRECT_DEPTH) return OttPiracyDecision(false)
+        val normHost = host?.let { DomainBlockMatcher.normalizeDomain(it) }
+            ?: fullUrl?.let { DomainBlockMatcher.normalizeDomain(it) }
+            ?: return OttPiracyDecision(false)
+        val normPath = WebUrlHelpers.normalizeUrlPath(
+            rawUrlOrPath = fullUrl.orEmpty().ifBlank { "/" },
+            maxDecodePasses = MAX_DECODE_PASSES,
+            lowercase = true
+        )
+        val rawQuery = fullUrl?.let { WebUrlHelpers.extractRawQueryPart(it) }.orEmpty()
+        val visitKey = "$normHost$normPath?$rawQuery"
+        if (!visited.add(visitKey)) return OttPiracyDecision(false)
 
-    private fun evaluateRedirectTarget(rawUrl: String): OttPiracyDecision? {
-        val uri = runCatching { java.net.URI(rawUrl) }.getOrNull() ?: return null
-        val host = uri.host?.let { DomainBlockMatcher.normalizeDomain(it)?.lowercase() }.orEmpty()
-        if (host.isBlank() || isPreservedYouTubeHost(host)) return null
-        if (matchesDomainSet(host, PROHIBITED_OTT_DOMAINS)) {
-            return OttPiracyDecision(
-                shouldBlock = true,
-                blockType = BlockType.PROHIBITED_OTT_WEB,
-                reason = "Redirect to prohibited OTT/DRM destination blocked ($host)",
-                notificationText = "OTT streaming site blocked by Smaranam."
-            )
-        }
-        if (matchesDomainSet(host, PROHIBITED_PIRACY_DOMAINS)) {
-            return OttPiracyDecision(
-                shouldBlock = true,
-                blockType = BlockType.PROHIBITED_PIRACY_WEB,
-                reason = "Redirect to prohibited piracy destination blocked ($host)",
-                notificationText = "Piracy or streaming aggregator site blocked by Smaranam."
-            )
-        }
-        val path = uri.rawPath.orEmpty().lowercase()
-        for ((baseHost, paths) in GENERAL_HOST_BLOCKED_PATHS) {
-            if ((host == baseHost || host.endsWith(".$baseHost")) && paths.any { path.contains(it) }) {
-                val amazonVideo = baseHost.startsWith("amazon.")
-                return OttPiracyDecision(
-                    shouldBlock = true,
-                    blockType = if (amazonVideo) BlockType.PROHIBITED_OTT_WEB else BlockType.PROHIBITED_PIRACY_WEB,
-                    reason = "Redirect to prohibited destination path blocked ($host)",
-                    notificationText = if (amazonVideo) "OTT streaming platform blocked by Smaranam." else "Piracy directory blocked by Smaranam."
+        val directDecision = evaluateHostAndPath(
+            host = normHost,
+            fullUrl = fullUrl,
+            isRedirectTarget = depth > 0
+        )
+        if (directDecision.shouldBlock) return directDecision
+
+        if (depth < MAX_REDIRECT_DEPTH) {
+            val targets = extractAllRedirectTargets(normHost, fullUrl)
+            for (target in targets) {
+                val targetHost = DomainBlockMatcher.normalizeDomain(target) ?: continue
+                val nested = evaluateWebRecursive(
+                    host = targetHost,
+                    fullUrl = target,
+                    depth = depth + 1,
+                    visited = visited
                 )
+                if (nested.shouldBlock) return nested
             }
         }
-        return null
+        return OttPiracyDecision(false)
     }
+
+    /**
+     * Extracts ALL explicit URL-valued redirect targets (multiple params + repeated same param,
+     * capped at [MAX_REDIRECT_TARGETS_PER_URL]).
+     *
+     * Handles:
+     *  - Bounded 5-pass percent-decoding on BOTH keys and values (early exit, preserves literal `+`)
+     *  - Schemeless URLs (`www.google.co.in/url?q=...`)
+     *  - Validated Google ccTLD `/url?q=...` (never `startsWith("google.")`, never `/search?q=...`)
+     *  - `youtube.com/redirect?q=...`
+     *  - Protocol-relative `//host/path` and validated bare-host redirect values
+     */
+    fun extractAllRedirectTargets(normalizedHost: String, fullUrl: String?): List<String> {
+        if (fullUrl.isNullOrBlank()) return emptyList()
+        val query = WebUrlHelpers.extractRawQueryPart(fullUrl)
+        if (query.isBlank()) return emptyList()
+
+        val normHost = DomainBlockMatcher.normalizeDomain(normalizedHost) ?: normalizedHost.lowercase(Locale.ROOT)
+        val requestPath = WebUrlHelpers.normalizeUrlPath(fullUrl, maxDecodePasses = MAX_DECODE_PASSES, lowercase = true)
+            .trimEnd('/').ifEmpty { "/" }
+
+        val isGoogleUrlRedirect = WebUrlHelpers.isValidGoogleSearchHost(normHost) && requestPath == "/url"
+        val isYouTubeRedirect = isPreservedYouTubeHost(normHost) && requestPath == "/redirect"
+        val allowQParam = isGoogleUrlRedirect || isYouTubeRedirect
+
+        val out = ArrayList<String>(2)
+        for (pair in query.split('&')) {
+            if (out.size >= MAX_REDIRECT_TARGETS_PER_URL) break
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            val rawKey = pair.substring(0, eqIdx)
+            val key = WebUrlHelpers.decodePercentBounded(rawKey, MAX_DECODE_PASSES)
+                .trim()
+                .lowercase(Locale.ROOT)
+            if (key !in BASE_REDIRECT_KEYS && !(allowQParam && key == "q")) continue
+
+            val rawVal = pair.substring(eqIdx + 1)
+            val decoded = WebUrlHelpers.decodePercentBounded(rawVal, MAX_DECODE_PASSES).trim()
+            if (decoded.isEmpty()) continue
+
+            val normalizedTarget = normalizeRedirectCandidate(decoded)
+            if (normalizedTarget != null) {
+                out.add(normalizedTarget)
+            }
+        }
+        return out
+    }
+
+    private fun normalizeRedirectCandidate(decoded: String): String? {
+        val trimmed = decoded.trim()
+        if (trimmed.isEmpty() || trimmed.any { it == '\n' || it == '\r' || it.code < 0x20 }) return null
+        return when {
+            trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) -> {
+                if (DomainBlockMatcher.normalizeDomain(trimmed) != null) trimmed else null
+            }
+            trimmed.startsWith("//") -> {
+                val withScheme = "https:$trimmed"
+                if (DomainBlockMatcher.normalizeDomain(withScheme) != null) withScheme else null
+            }
+            else -> {
+                // Allow bare-host values on explicit redirect keys (e.g. ?url=netflix.com/watch/123),
+                // while rejecting plain words like ?to=home via normalizeDomain.
+                val firstPart = trimmed.substringBefore('/').substringBefore('\\').substringBefore('?').substringBefore('#')
+                if (firstPart.contains('.') && DomainBlockMatcher.normalizeDomain(firstPart) != null) {
+                    "https://$trimmed"
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    fun extractRedirectTarget(normalizedHost: String, fullUrl: String?): String? =
+        extractAllRedirectTargets(normalizedHost, fullUrl).firstOrNull()
 
     fun isPreservedYouTubeHost(normalizedHost: String): Boolean {
         return normalizedHost == "youtube.com" ||
@@ -354,10 +468,12 @@ object ProhibitedOttAndPiracyPolicy {
     }
 
     private fun matchesDomainSet(normalizedHost: String, domains: Set<String>): Boolean {
-        if (normalizedHost in domains) return true
-        for (d in domains) {
-            if (normalizedHost.endsWith(".$d")) return true
+        var matched = false
+        DomainBlockMatcher.forEachParentDomain(normalizedHost) { candidate ->
+            if (!matched && candidate in domains) {
+                matched = true
+            }
         }
-        return false
+        return matched
     }
 }

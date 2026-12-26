@@ -10,6 +10,15 @@ import com.example.data.repository.FreedomRepository
 import com.example.data.repository.InstalledAppsProvider
 import com.example.data.sync.FilterListSyncEngine
 import com.example.domain.CompactDomainIndex
+import com.example.protection.coordinator.FilterListSyncJobService
+import com.example.protection.coordinator.ProtectionModeCoordinator
+import com.example.protection.dns.DnsResponseCache
+import com.example.protection.dns.DnsUpstreamSelector
+import com.example.protection.dns.DotClient
+import com.example.protection.dns.DotHealthMonitor
+import com.example.protection.dns.LocalDotBindProbe
+import com.example.protection.dns.PrivateDnsStatusMonitor
+import com.example.protection.web.WebPolicyEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +33,7 @@ class FreedomContainer(app: Application) {
     val database: FreedomDatabase = FreedomDatabase.getInstance(app)
     val fastStore: FastBlockStateStore = FastBlockStateStore(app)
     val domainIndex: CompactDomainIndex = CompactDomainIndex()
+    val webPolicyEngine: WebPolicyEngine = WebPolicyEngine(domainIndex)
     val installedAppsProvider: InstalledAppsProvider = InstalledAppsProvider(app)
     val alarmScheduler: SessionAlarmScheduler = SessionAlarmScheduler(app)
     val permissionChecker: PermissionStatusChecker = PermissionStatusChecker(app)
@@ -34,6 +44,29 @@ class FreedomContainer(app: Application) {
         dao = database.freedomDao(),
         fastStore = fastStore,
         domainIndex = domainIndex
+    )
+    val dnsResponseCache: DnsResponseCache = DnsResponseCache()
+    val dnsUpstreamSelector: DnsUpstreamSelector = DnsUpstreamSelector(
+        preferredProviderId = fastStore.getPreferredDnsProviderId()
+    )
+    val dotHealthMonitor: DotHealthMonitor = DotHealthMonitor(dotClient = DotClient())
+    val privateDnsStatusMonitor: PrivateDnsStatusMonitor = PrivateDnsStatusMonitor(
+        context = app,
+        onNetworkChanged = {
+            dnsResponseCache.clearOnNetworkChange()
+            dnsUpstreamSelector.resetOnNetworkChange()
+        }
+    )
+    val localDotBindProbe: LocalDotBindProbe = LocalDotBindProbe(
+        privateDnsStatusMonitor = privateDnsStatusMonitor,
+        healthMonitor = dotHealthMonitor
+    )
+    val protectionModeCoordinator: ProtectionModeCoordinator = ProtectionModeCoordinator(
+        privateDnsStateFlow = privateDnsStatusMonitor.statusFlow,
+        healthFlow = dotHealthMonitor.healthFlow,
+        selector = dnsUpstreamSelector,
+        dotHealthMonitor = dotHealthMonitor,
+        emergencyFallbackEnabledProvider = { fastStore.isEmergencyDnsFallbackEnabled() }
     )
     val repository: FreedomRepository = FreedomRepository(
         context = app,
@@ -56,8 +89,14 @@ class FreedomApplication : Application() {
         super.onCreate()
         FreedomMonitorService.ensureNotificationChannels(this)
         container = FreedomContainer(this)
+        runCatching { container.privateDnsStatusMonitor.start() }
+        runCatching { container.protectionModeCoordinator.start() }
+        runCatching {
+            FilterListSyncJobService.schedule(this, container.fastStore.getFilterUpdateFrequency())
+        }
         appScope.launch {
-            container.repository.initialize()
+            runCatching { container.repository.initialize() }
+            runCatching { container.protectionModeCoordinator.runHealthProbeCycle() }
         }
     }
 }
