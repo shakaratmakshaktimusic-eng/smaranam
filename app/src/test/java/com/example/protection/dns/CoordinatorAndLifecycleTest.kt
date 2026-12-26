@@ -181,5 +181,11 @@ class CoordinatorAndLifecycleTest {
         assertTrue(xmlNoComments.contains(".blocker.FreedomAccessibilityService"))
         assertTrue(xmlNoComments.contains(".protection.dns.DnsOnlyVpnService"))
         assertTrue(xmlNoComments.contains(".ui.SmaranamSettingsTileService"))
+
+        assertTrue(
+            "MainActivity must be launchable from the Android app drawer",
+            xmlNoComments.contains("<action android:name=\\"android.intent.action.MAIN\\" />") &&
+                xmlNoComments.contains("<category android:name=\\"android.intent.category.LAUNCHER\\" />")
+        )
     }
 }
