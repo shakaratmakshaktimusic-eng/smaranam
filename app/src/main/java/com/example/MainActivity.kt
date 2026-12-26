@@ -221,6 +221,8 @@ private fun FreedomAppRoot(
                     onRefreshDnsStatus = { viewModel.refreshDnsStatus() },
                     onUpdateFilterListsNow = { viewModel.updateFilterListsNow() },
                     onSetFilterUpdateFrequency = { viewModel.setFilterUpdateFrequency(it) },
+                    onAddAllowedWebsite = { viewModel.addAllowedWebsite(it) },
+                    onRemoveAllowedWebsite = { viewModel.removeAllowedWebsite(it) },
                     isDnsVpnActive = isDnsVpnActive,
                     isUsingIspFallback = isUsingIspFallback,
                     onStartDnsVpn = onStartDnsVpn,
