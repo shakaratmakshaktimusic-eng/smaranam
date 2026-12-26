@@ -12,7 +12,6 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.service.notification.NotificationListenerService
 import com.example.FreedomApplication
 import com.example.MainActivity
 import java.io.FileInputStream
@@ -257,7 +256,7 @@ class DnsOnlyVpnService : VpnService() {
         val totalLength = readU16(packet, 2)
         if (totalLength > packet.size || totalLength < headerLength + 8) return null
         val fragment = readU16(packet, 6)
-        if ((fragment and IPV4_FRAGMENT_OFFSET_MASK) != 0) return null
+        if ((fragment and IPV4_FRAGMENT_MASK) != 0) return null
         val udpOffset = headerLength
         val udpLength = readU16(packet, udpOffset + 4)
         if (udpLength < 8 || udpOffset + udpLength > totalLength) return null
@@ -370,7 +369,8 @@ class DnsOnlyVpnService : VpnService() {
         sum += (udpLength and 0xFFFF).toLong()
         sum += IP_PROTOCOL_UDP.toLong()
         sum += checksumSum(packet, 40, udpLength)
-        return foldChecksum(sum).let { if (it == 0) 0xFFFF else it }
+        val checksum = foldChecksum(sum).inv() and 0xFFFF
+        return if (checksum == 0) 0xFFFF else checksum
     }
 
     private fun internetChecksum(bytes: ByteArray, offset: Int, length: Int): Int =
@@ -488,7 +488,7 @@ class DnsOnlyVpnService : VpnService() {
         private const val DNS_INTERFACE_IPV6 = "fd42:5353:5353::1"
         private const val DNS_PORT = 53
         private const val IP_PROTOCOL_UDP = 17
-        private const val IPV4_FRAGMENT_OFFSET_MASK = 0x1FFF
+        private const val IPV4_FRAGMENT_MASK = 0x3FFF
         private const val DNS_FLAG_TRUNCATED = 0x0200
         private const val MAX_DNS_UDP_RESPONSE = 4096
         private const val MAX_DNS_UDP_PAYLOAD = 1400
