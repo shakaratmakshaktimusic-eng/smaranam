@@ -1,0 +1,2351 @@
+package com.example.blocker
+
+import android.accessibilityservice.AccessibilityService
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import android.graphics.Rect
+import android.net.Uri
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import com.example.FreedomApplication
+import com.example.domain.BlockDecisionEngine
+import com.example.domain.ContentProtectionConfig
+import com.example.domain.DomainBlockMatcher
+import com.example.domain.ProhibitedOttAndPiracyPolicy
+import com.example.domain.SafeSearchEngine
+import com.example.domain.WebsiteCategory
+import com.example.domain.YouTubeChannelVerificationTracker
+import com.example.domain.YouTubeClientRegistry
+import com.example.domain.YouTubeStudyEngine
+import com.example.domain.YouTubeSubscriptionSyncEngine
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Pure zero-VPN real-time blocking engine powered by Android AccessibilityService.
+ *
+ * Enforces:
+ *  1. Instantaneous, smooth Home eviction with a brief non-touchable transition cover,
+ *     transient audio pause, MediaSession termination, and staggered background process
+ *     termination + heads-up notification.
+ *  2. Semantic floating-window & PiP teardown without blind coordinate clicks or drags.
+ *  3. Locked Mode 5-minute continuous Emergency Settings Waiting Room -> 3-minute unlock.
+ *  4. Website Allowlist, Full Internet Browsing Block, hostname filters, SafeSearch, and
+ *     YouTube Study Mode.
+ */
+class FreedomAccessibilityService : AccessibilityService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var overlayManager: FreedomOverlayManager
+
+    // Per-target throttling prevents one busy package from suppressing enforcement for another.
+    private val lastEnforcementTimesMs = ConcurrentHashMap<String, Long>()
+    private val lastContentEventTimesMs = ConcurrentHashMap<String, Long>()
+
+    // Phase 1: Epoch, tab-fingerprint, pending-revalidation, and per-package throttle state
+
+    @Volatile
+    private var lastMiniRecheckScheduledAtMs: Long = 0L
+
+    // RAM-only per-browser last loaded host cache so scrolling down (which auto-hides Chrome/Brave/
+    // Samsung Internet's URL bar) never drops website/category/domain enforcement.
+    private data class CachedBrowserHost(
+        val host: String,
+        val fullUrl: String,
+        val rawUrl: String?,
+        val observedAtElapsedMs: Long
+    )
+    private val lastLoadedBrowserHosts = ConcurrentHashMap<String, CachedBrowserHost>()
+
+    private fun resolveEffectiveWebInspection(
+        pkg: String,
+        raw: BrowserUrlExtractor.WebInspectionResult,
+        nowElapsedMs: Long
+    ): BrowserUrlExtractor.WebInspectionResult {
+        if (!raw.isKnownBrowser) return raw
+        if (raw.isBrowserHomeOrHistoryScreen) {
+            lastLoadedBrowserHosts.remove(pkg)
+            return raw
+        }
+        if (!raw.extractedHost.isNullOrBlank() && !raw.isUrlBarFocused) {
+            if (lastLoadedBrowserHosts.size > 16) {
+                val cutoff = nowElapsedMs - 180_000L
+                lastLoadedBrowserHosts.entries.removeIf { it.value.observedAtElapsedMs < cutoff }
+            }
+            lastLoadedBrowserHosts[pkg] = CachedBrowserHost(
+                host = raw.extractedHost,
+                fullUrl = raw.extractedFullUrl ?: raw.extractedHost,
+                rawUrl = raw.rawUrlWithQuery,
+                observedAtElapsedMs = nowElapsedMs
+            )
+            return raw
+        }
+        if (raw.extractedHost.isNullOrBlank() && !raw.isUrlBarFocused) {
+            val cached = lastLoadedBrowserHosts[pkg]
+            if (cached != null && (nowElapsedMs - cached.observedAtElapsedMs) in 0L..180_000L) {
+                return raw.copy(
+                    extractedHost = cached.host,
+                    extractedFullUrl = cached.fullUrl,
+                    rawUrlWithQuery = cached.rawUrl
+                )
+            }
+        }
+        return raw
+    }
+
+    @Volatile
+    private var lastApprovedYouTubePkg: String = ""
+
+    @Volatile
+    private var lastApprovedYouTubeSessionKey: String = ""
+
+    @Volatile
+    private var lastApprovedYouTubeWasLive: Boolean = false
+
+    @Volatile
+    private var lastApprovedYouTubeTimeMs: Long = 0L
+
+    @Volatile
+    private var lastUnverifiedYouTubePkg: String = ""
+
+    @Volatile
+    private var lastUnverifiedYouTubeTimeMs: Long = 0L
+
+    @Volatile
+    private var firstUnknownYouTubeWatchPkg: String = ""
+
+    @Volatile
+    private var firstUnknownYouTubeWatchSinceMs: Long = 0L
+
+    // 1.5s Watch-Collapse Back Lockout: once a single Back collapses Watch -> Miniplayer,
+    // NEVER fire a second GLOBAL_ACTION_BACK while miniplayer close passes run (prevents
+    // accidental exit to Android Home / Vivo floating-window bounce!).
+    @Volatile
+    private var lastWatchCollapseCutPkg: String = ""
+
+    @Volatile
+    private var lastWatchCollapseCutTimeMs: Long = 0L
+
+    private val ytVerificationTracker = YouTubeChannelVerificationTracker()
+
+    @Volatile
+    private var persistentFloatingShieldActive: Boolean = false
+
+    @Volatile
+    private var consecutiveFloatingHits: Int = 0
+
+    @Volatile
+    private var lastFloatingPkg: String = ""
+
+    @Volatile
+    private var lastNotifiedFloatingPkg: String = ""
+
+    private val floatingWatchdogRunnable = Runnable {
+        recheckActiveWindowsNow()
+    }
+
+    // Coalesced single-shot follow-up recheck used whenever a short anti-double-action debounce
+    // suppresses a duplicate Back/Home press so NO repeated attempt (#1..#50+) across Apps,
+    // Websites, Searches, Images, Videos, or YouTube can EVER be silently dropped!
+    private val throttledEnforcementRecheckRunnable = Runnable {
+        recheckActiveWindowsNow()
+    }
+
+    // Rate-limit heavy side effects (NotificationManager IPC, Room SQLite audit inserts,
+    // AudioFocus Binder calls, and ActivityManager.killBackgroundProcesses) during rapid retries
+    // so enforcement stays instant (<20ms) and NEVER slows down after 10x/20x/50x attempts!
+    private val lastBlockedAlertTimesMs = ConcurrentHashMap<String, Long>()
+    private val lastDbAuditTimesMs = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var lastAudioFocusPauseMs: Long = 0L
+    private val pendingBgKillJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
+    private fun scheduleThrottledRecheck(delayMs: Long) {
+        mainHandler.removeCallbacks(throttledEnforcementRecheckRunnable)
+        mainHandler.postDelayed(throttledEnforcementRecheckRunnable, delayMs.coerceIn(220L, 650L))
+    }
+
+    private fun showThrottledBlockedAlert(pkg: String, message: String) {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastBlockedAlertTimesMs[pkg]
+        if (prev != null && (now - prev) < 2_500L) return
+        lastBlockedAlertTimesMs[pkg] = now
+        if (lastBlockedAlertTimesMs.size > 64) {
+            val cutoff = now - 60_000L
+            lastBlockedAlertTimesMs.entries.removeAll { it.value < cutoff }
+        }
+        serviceScope.launch(Dispatchers.Default) {
+            runCatching {
+                FreedomBlockNotifier.showBlockedAlert(
+                    context = this@FreedomAccessibilityService,
+                    message = message
+                )
+            }
+        }
+    }
+
+    private fun recordThrottledBlockEvent(
+        sessionId: Long,
+        blockedPackage: String,
+        appLabel: String,
+        reason: String
+    ) {
+        val key = "$blockedPackage:$reason"
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastDbAuditTimesMs[key]
+        if (prev != null && now - prev < 3_000L) return
+        lastDbAuditTimesMs[key] = now
+        if (lastDbAuditTimesMs.size > 96) {
+            val cutoff = now - 60_000L
+            lastDbAuditTimesMs.entries.removeAll { it.value < cutoff }
+        }
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.repository.recordBlockEvent(
+                    sessionId = sessionId,
+                    packageName = blockedPackage,
+                    appLabel = appLabel,
+                    reason = reason
+                )
+            }
+        }
+    }
+
+    private val trailingContentRecheckRunnable = Runnable { recheckActiveWindowsNow() }
+    private val evictionFollowUpRecheckRunnable = Runnable { recheckActiveWindowsNow() }
+
+    @Volatile
+    private var lastScheduleReconcileElapsedMs: Long = 0L
+
+    @Volatile
+    private var timeReceiverRegistered: Boolean = false
+
+    private val scheduleTransitionRunnable = Runnable {
+        val container = (applicationContext as? FreedomApplication)?.container ?: return@Runnable
+        val nextWall = container.fastStore.getNextScheduleTransitionWallMs()
+        val nowWall = System.currentTimeMillis()
+        if (nextWall > 0L && nowWall >= nextWall) {
+            requestScheduleReconciliation(force = true)
+        } else if (nextWall > nowWall) {
+            // Re-arm for remaining duration (guards against uptimeMillis pausing during deep sleep)
+            armNextScheduleTransitionTimer(nextWall)
+        }
+    }
+
+    private val timeAndScreenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val container = (applicationContext as? FreedomApplication)?.container ?: return
+            val nowWall = System.currentTimeMillis()
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val snapshot = container.fastStore.readSnapshot()
+            val nextWall = container.fastStore.getNextScheduleTransitionWallMs()
+
+            when (action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                    mainHandler.removeCallbacks(evictionFollowUpRecheckRunnable)
+                }
+                Intent.ACTION_TIME_CHANGED,
+                Intent.ACTION_TIMEZONE_CHANGED -> {
+                    requestScheduleReconciliation(force = true)
+                }
+                Intent.ACTION_TIME_TICK,
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                        mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                        mainHandler.postDelayed(trailingContentRecheckRunnable, 180L)
+                    }
+                    val transitionDue = nextWall > 0L && nowWall >= nextWall
+                    val activeJustExpired = snapshot.isActive && !snapshot.isStillActive(nowWall, nowElapsed)
+                    if (transitionDue || activeJustExpired) {
+                        requestScheduleReconciliation(force = true)
+                    } else if (nextWall > nowWall) {
+                        armNextScheduleTransitionTimer(nextWall)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerTimeAndScreenReceiver() {
+        if (timeReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                timeAndScreenReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            timeReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterTimeAndScreenReceiver() {
+        if (!timeReceiverRegistered) return
+        runCatching { unregisterReceiver(timeAndScreenReceiver) }
+        timeReceiverRegistered = false
+    }
+
+    private fun armNextScheduleTransitionTimer(nextWallMs: Long) {
+        mainHandler.removeCallbacks(scheduleTransitionRunnable)
+        if (nextWallMs <= 0L) return
+        val nowWall = System.currentTimeMillis()
+        val remainingMs = nextWallMs - nowWall
+        if (remainingMs <= 0L) {
+            requestScheduleReconciliation(force = false)
+            return
+        }
+        // Cap single postDelayed chunk at 10 minutes so Doze / deep-sleep clock drift
+        // can never delay a recurring schedule start; re-arms cleanly until exact trigger.
+        val delayMs = minOf(
+            remainingMs + SessionAlarmScheduler.BOUNDARY_SAFETY_MARGIN_MS,
+            10L * 60L * 1_000L
+        ).coerceAtLeast(250L)
+        mainHandler.postDelayed(scheduleTransitionRunnable, delayMs)
+    }
+
+    private fun requestScheduleReconciliation(force: Boolean) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!force && nowElapsed - lastScheduleReconcileElapsedMs < 2_500L) return
+        lastScheduleReconcileElapsedMs = nowElapsed
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        serviceScope.launch {
+            runCatching {
+                container.repository.reconcileSessionState()
+            }
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        overlayManager = FreedomOverlayManager(this)
+        FreedomBlockNotifier.ensureChannel(this)
+        _isRunning.value = true
+        instance = this
+        registerTimeAndScreenReceiver()
+        // Warm dynamic browser discovery cache for reliable URL extraction.
+        (applicationContext as? FreedomApplication)?.container?.installedAppsProvider?.getInstalledBrowserPackages(forceRefresh = true)
+        // Immediately reconcile schedules & arm transition timer even if OS restarted
+        // the AccessibilityService in the background without opening Smaranam.
+        requestScheduleReconciliation(force = true)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val eventType = event.eventType
+        val eventPkg = event.packageName?.toString()
+        val eventClass = event.className?.toString()
+        val now = SystemClock.elapsedRealtime()
+
+        val isInteractiveNavEvent = eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_SELECTED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        val isContentOrScrollEvent = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+
+        // Never spend work re-scanning windows on our own UI's recomposition/scroll chatter.
+        if (eventPkg == packageName && (isContentOrScrollEvent || isInteractiveNavEvent)) {
+            return
+        }
+
+        val container = (applicationContext as? FreedomApplication)?.container
+        val snapshot = container?.fastStore?.readSnapshot()
+        val dynamicBrowsers = container
+            ?.installedAppsProvider
+            ?.getInstalledBrowserPackages()
+            .orEmpty()
+        val isPriorityEvent = !eventPkg.isNullOrBlank() && (
+            eventPkg.contains("youtube", ignoreCase = true) ||
+                eventPkg.contains("morphe", ignoreCase = true) ||
+                eventPkg.contains("newpipe", ignoreCase = true) ||
+                eventPkg.contains("libretube", ignoreCase = true) ||
+                BrowserUrlExtractor.isGoogleAppPackage(eventPkg) ||
+                BrowserUrlExtractor.isBrowserPackage(eventPkg, dynamicBrowsers)
+            )
+
+        // Never throttle window transitions or content events coming from a likely blocked app.
+        val isLikelyBlockedTarget = snapshot != null &&
+            !eventPkg.isNullOrBlank() &&
+            eventPkg != packageName &&
+            eventPkg != "com.android.systemui" &&
+            !eventPkg.startsWith("com.android.launcher") &&
+            snapshot.isStillActive(System.currentTimeMillis(), now) &&
+            eventPkg !in snapshot.allowedPackages
+
+        // Cheaply ignore view click/selection/focus events from non-target apps (zero overhead)
+        if (isInteractiveNavEvent) {
+            if (!isPriorityEvent && !isLikelyBlockedTarget) return
+            if (isPriorityEvent) {
+                mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                mainHandler.postDelayed(trailingContentRecheckRunnable, 65L)
+            }
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            if (isPriorityEvent) {
+                mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                mainHandler.postDelayed(trailingContentRecheckRunnable, 85L)
+            }
+        }
+
+        // Per-package throttle with trailing debounce; bypassed for likely blocked apps so
+        // launch frames are cut immediately instead of waiting for a slow timer.
+        if ((isContentOrScrollEvent || isInteractiveNavEvent) && !isLikelyBlockedTarget) {
+            val minInterval = if (isPriorityEvent) 55L else 140L
+            val eventKey = eventPkg.orEmpty()
+            val previousAt = lastContentEventTimesMs[eventKey]
+            if (previousAt != null && now - previousAt < minInterval) {
+                if (isPriorityEvent) {
+                    mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                    mainHandler.postDelayed(trailingContentRecheckRunnable, 60L)
+                }
+                return
+            }
+            lastContentEventTimesMs[eventKey] = now
+        }
+
+        scanAllWindowsAndEnforce(eventPkg, eventClass)
+    }
+
+    fun recheckActiveWindowsNow() {
+        scanAllWindowsAndEnforce(null, null)
+    }
+
+    private fun scanAllWindowsAndEnforce(
+        triggerPackage: String?,
+        triggerClassName: String?
+    ) {
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val snapshot = container.fastStore.readSnapshot()
+        val contentConfig = container.fastStore.readContentProtectionConfig()
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+
+        val isSessionActive = snapshot.isStillActive(nowWall, nowElapsed)
+        val isStrictActive = isSessionActive && snapshot.strictMode
+
+        // O(1) self-healing schedule wakeup: if a recurring/later schedule start or end
+        // timestamp has arrived (even when AlarmManager was throttled by OEM/Doze or exact
+        // alarms are off), trigger background reconciliation immediately without app open.
+        val nextTransitionWallMs = container.fastStore.getNextScheduleTransitionWallMs()
+        if ((nextTransitionWallMs > 0L && nowWall >= nextTransitionWallMs) ||
+            (snapshot.isActive && !isSessionActive)
+        ) {
+            requestScheduleReconciliation(force = false)
+        }
+
+        val (screenWidth, screenHeight) = getActualDisplayDimensions()
+
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+
+        // Outside focus sessions, enforce host-only website rules and user-enabled YouTube Study Mode.
+        if (!isSessionActive) {
+            clearFloatingShieldAndCounters()
+            evaluateAlwaysOnContentProtection(
+                allWindows = allWindows,
+                triggerPackage = triggerPackage,
+                triggerClassName = triggerClassName,
+                contentConfig = contentConfig,
+                allowedWebPatterns = snapshot.allowedWebPatterns,
+                strictMode = false,
+                sessionId = -1L,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight
+            )
+            return
+        }
+
+        val hasSplitDivider = allWindows.any {
+            it.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
+        }
+        val hasImeWindow = allWindows.any {
+            it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        }
+
+        val observedWindows = mutableListOf<BlockDecisionEngine.ObservedWindow>()
+        val windowNodesByPkg = HashMap<String, Pair<AccessibilityNodeInfo?, Rect>>()
+
+        val shouldInspectWebContent =
+            snapshot.fullInternetBrowsingBlock ||
+                snapshot.blockedWebCategories.isNotEmpty() ||
+                snapshot.customBlockedDomains.isNotEmpty()
+
+        val dynamicBrowsers = container.installedAppsProvider.getInstalledBrowserPackages()
+
+        for (win in allWindows) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString() ?: continue
+            if (pkg.isBlank()) continue
+
+            val isPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                win.isInPictureInPictureMode
+            } else {
+                false
+            }
+
+            val bounds = Rect()
+            win.getBoundsInScreen(bounds)
+            // Require BOTH dimensions below threshold and no soft keyboard open so normal
+            // apps or dialogs with an open IME are never misclassified as floating windows.
+            val isFloating = !isPip && !hasSplitDivider && !hasImeWindow &&
+                bounds.width() > 0 && bounds.height() > 0 &&
+                bounds.width() < (screenWidth * 0.86f) &&
+                bounds.height() < (screenHeight * 0.80f)
+
+            if (isFloating || isPip) {
+                windowNodesByPkg[pkg] = root to Rect(bounds)
+            }
+
+            val classForWindow = if (pkg == triggerPackage) triggerClassName else null
+            val rawWebInspection = if (shouldInspectWebContent &&
+                (pkg in snapshot.allowedPackages || BrowserUrlExtractor.isBrowserPackage(pkg, dynamicBrowsers))
+            ) {
+                BrowserUrlExtractor.inspectWindow(root, pkg, classForWindow, dynamicBrowsers)
+            } else {
+                BrowserUrlExtractor.WebInspectionResult(
+                    isKnownBrowser = BrowserUrlExtractor.isBrowserPackage(pkg, dynamicBrowsers)
+                )
+            }
+            val webInspection = resolveEffectiveWebInspection(pkg, rawWebInspection, nowElapsed)
+
+            observedWindows.add(
+                BlockDecisionEngine.ObservedWindow(
+                    packageName = pkg,
+                    windowClassName = classForWindow,
+                    extractedHost = webInspection.extractedHost,
+                    extractedFullUrl = webInspection.extractedFullUrl,
+                    isKnownBrowser = webInspection.isKnownBrowser,
+                    isCustomTabOrWebView = webInspection.isCustomTabOrWebView,
+                    isUrlBarFocused = webInspection.isUrlBarFocused,
+                    isPictureInPicture = isPip,
+                    isFloatingWindow = isFloating,
+                    isSplitScreenActive = hasSplitDivider
+                )
+            )
+        }
+
+        // If a newly launched app window has not attached to AccessibilityWindows yet, schedule
+        // an immediate short recheck so it is caught as soon as its first frame renders.
+        if (!triggerPackage.isNullOrBlank() &&
+            triggerPackage != packageName &&
+            triggerPackage !in snapshot.allowedPackages &&
+            observedWindows.none { it.packageName == triggerPackage }
+        ) {
+            mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+            mainHandler.postDelayed(trailingContentRecheckRunnable, 55L)
+        }
+
+        // Fallback if window enumeration returned empty
+        if (observedWindows.isEmpty() && !triggerPackage.isNullOrBlank()) {
+            val root = runCatching { rootInActiveWindow }.getOrNull()
+            val rawWebInspection = if (shouldInspectWebContent) {
+                BrowserUrlExtractor.inspectWindow(root, triggerPackage, triggerClassName, dynamicBrowsers)
+            } else {
+                BrowserUrlExtractor.WebInspectionResult(
+                    isKnownBrowser = BrowserUrlExtractor.isBrowserPackage(triggerPackage, dynamicBrowsers)
+                )
+            }
+            val webInspection = resolveEffectiveWebInspection(triggerPackage, rawWebInspection, nowElapsed)
+            observedWindows.add(
+                BlockDecisionEngine.ObservedWindow(
+                    packageName = triggerPackage,
+                    windowClassName = triggerClassName,
+                    extractedHost = webInspection.extractedHost,
+                    extractedFullUrl = webInspection.extractedFullUrl,
+                    isKnownBrowser = webInspection.isKnownBrowser,
+                    isCustomTabOrWebView = webInspection.isCustomTabOrWebView,
+                    isUrlBarFocused = webInspection.isUrlBarFocused
+                )
+            )
+        }
+
+        if (observedWindows.isEmpty()) return
+
+        val dynamicExempt = container.installedAppsProvider.getDynamicExemptPackages()
+        var decision = BlockDecisionEngine.evaluateWindows(
+            windows = observedWindows,
+            snapshot = snapshot,
+            domainIndex = container.domainIndex,
+            ownPackageName = packageName,
+            dynamicExemptPackages = dynamicExempt,
+            nowWallMs = nowWall,
+            nowElapsedRealtimeMs = nowElapsed
+        )
+
+        when (decision) {
+            is BlockDecisionEngine.Decision.Allow -> {
+                clearFloatingShieldAndCounters()
+                evaluateAlwaysOnContentProtection(
+                    allWindows = allWindows,
+                    triggerPackage = triggerPackage,
+                    triggerClassName = triggerClassName,
+                    contentConfig = contentConfig,
+                    allowedWebPatterns = snapshot.allowedWebPatterns,
+                    strictMode = isStrictActive,
+                    sessionId = snapshot.sessionId,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                )
+            }
+
+            is BlockDecisionEngine.Decision.BlockApp -> {
+                if (decision.isFloatingWindow || decision.isPictureInPicture) {
+                    val pair = windowNodesByPkg[decision.packageName]
+                    enforceFloatingOrPipTeardown(
+                        blockedPackage = decision.packageName,
+                        targetRoot = pair?.first,
+                        targetBounds = pair?.second,
+                        allWindows = allWindows,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight,
+                        isPip = decision.isPictureInPicture,
+                        snapshot = snapshot
+                    )
+                } else {
+                    clearFloatingShieldAndCounters()
+                    enforceQuietAppBlock(
+                        blockedPackage = decision.packageName,
+                        reason = if (decision.isSystemTamperLock) {
+                            "System app locked during Locked Mode"
+                        } else if (decision.isMultiWindowOrPip) {
+                            "Blocked split-screen app"
+                        } else {
+                            "Blocked by Allowlist"
+                        },
+                        notificationText = if (decision.isSystemTamperLock) {
+                            "Locked by Freedom during Locked Mode. Stay focused."
+                        } else {
+                            "Blocked by Freedom. Do what matters."
+                        },
+                        snapshot = snapshot,
+                        isSplitScreen = decision.isMultiWindowOrPip
+                    )
+                }
+            }
+
+            is BlockDecisionEngine.Decision.BlockBrowsing -> {
+                clearFloatingShieldAndCounters()
+                enforceQuietWebBlock(
+                    blockedPackage = decision.packageName,
+                    reason = if (decision.isInAppWebView) {
+                        "In-app web link blocked"
+                    } else {
+                        "Full internet browsing block active"
+                    },
+                    notificationText = "Browsing blocked by Freedom. Do what matters.",
+                    snapshot = snapshot
+                )
+            }
+
+            is BlockDecisionEngine.Decision.BlockWebsite -> {
+                clearFloatingShieldAndCounters()
+                enforceQuietWebBlock(
+                    blockedPackage = decision.packageName,
+                    reason = "Website blocked (${decision.categoryTitle})",
+                    notificationText = "Website blocked by Freedom. Do what matters.",
+                    snapshot = snapshot
+                )
+            }
+
+            is BlockDecisionEngine.Decision.RequireSettingsWait -> {
+                clearFloatingShieldAndCounters()
+                enforceSettingsWaitingRoom(
+                    blockedPackage = decision.packageName,
+                    matchedRoute = decision.matchedRoute,
+                    snapshot = snapshot
+                )
+            }
+        }
+    }
+
+    /**
+     * Immediately covers the transitioning app frame with a smooth non-touchable shield,
+     * exits directly to Home, stops media/audio, and schedules staggered background process kills.
+     */
+    private fun enforceQuietAppBlock(
+        blockedPackage: String,
+        reason: String,
+        notificationText: String,
+        snapshot: BlockDecisionEngine.ActiveBlockSnapshot,
+        isSplitScreen: Boolean = false
+    ) {
+        val key = "app:$blockedPackage"
+        if (shouldThrottle(key, 180L)) {
+            scheduleThrottledRecheck(200L)
+            return
+        }
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+        lastLoadedBrowserHosts.remove(blockedPackage)
+
+        // 1. Cover the outgoing app frame seamlessly and exit directly to Home.
+        overlayManager.showTransitionCover(
+            title = "$appLabel Paused",
+            subtitle = reason,
+            durationMs = 340L
+        )
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+        pauseEvictedMediaAudio()
+
+        // 2. Kill the process once Android moves it out of foreground, plus one quick bounded check.
+        scheduleBackgroundProcessKill(blockedPackage)
+        val recheckDelayMs = if (isSplitScreen) 240L else 300L
+        mainHandler.postDelayed({
+            val freshSnapshot = container.fastStore.readSnapshot()
+            if (!freshSnapshot.isActive) return@postDelayed
+            if (freshSnapshot.remainingMillis(System.currentTimeMillis(), SystemClock.elapsedRealtime()) <= 0L) {
+                return@postDelayed
+            }
+            if (blockedPackage in freshSnapshot.allowedPackages) return@postDelayed
+
+            val stillVisible = runCatching {
+                windows.any { window ->
+                    if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@any false
+                    val root = window.root ?: return@any false
+                    try {
+                        root.packageName?.toString() == blockedPackage
+                    } finally {
+                        runCatching { root.recycle() }
+                    }
+                }
+            }.getOrDefault(false)
+            if (stillVisible) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+                pauseEvictedMediaAudio()
+                scheduleBackgroundProcessKill(blockedPackage)
+            }
+        }, recheckDelayMs)
+
+        // 3. Clean heads-up focus notification
+        showThrottledBlockedAlert(blockedPackage, notificationText)
+
+        // 4. Coalesced audit log write on IO dispatcher
+        recordThrottledBlockEvent(
+            sessionId = snapshot.sessionId,
+            blockedPackage = blockedPackage,
+            appLabel = appLabel,
+            reason = reason
+        )
+    }
+
+    /**
+     * Briefly requests transient Android AudioFocus off the main thread (debounced 600ms) so any
+     * media player (Reels, TikTok, Spotify, Podcasts, browser video) yields and pauses cleanly
+     * without piling up AudioService Binder IPC during rapid retries.
+     */
+    private fun pauseEvictedMediaAudio() {
+        val now = SystemClock.elapsedRealtime()
+        if ((now - lastAudioFocusPauseMs) < 600L) return
+        lastAudioFocusPauseMs = now
+        serviceScope.launch(Dispatchers.IO) {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@launch
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setOnAudioFocusChangeListener { }
+                        .build()
+                    am.requestAudioFocus(req)
+                    kotlinx.coroutines.delay(240L)
+                    runCatching { am.abandonAudioFocusRequest(req) }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    kotlinx.coroutines.delay(240L)
+                    @Suppress("DEPRECATION")
+                    runCatching { am.abandonAudioFocus(null) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Semantic teardown for genuine floating windows and Picture-in-Picture:
+     *  - Never dispatches coordinate taps/drags or clicks unlabeled buttons (so it never opens
+     *    Control Center, notification shade, or unrelated app buttons).
+     *  - Uses platform ACTION_DISMISS / explicit semantic close nodes, pauses audio, terminates
+     *    the process, and falls back directly to a clean non-flickering shield if needed.
+     */
+    private fun enforceFloatingOrPipTeardown(
+        blockedPackage: String,
+        targetRoot: AccessibilityNodeInfo?,
+        targetBounds: Rect?,
+        allWindows: List<AccessibilityWindowInfo>,
+        screenWidth: Int,
+        screenHeight: Int,
+        isPip: Boolean,
+        snapshot: BlockDecisionEngine.ActiveBlockSnapshot
+    ) {
+        if (persistentFloatingShieldActive && lastFloatingPkg == blockedPackage && overlayManager.isVisible) {
+            return
+        }
+
+        val key = "float:$blockedPackage:$isPip"
+        if (shouldThrottle(key, 220L)) {
+            scheduleThrottledRecheck(240L)
+            return
+        }
+
+        if (lastFloatingPkg == blockedPackage) {
+            consecutiveFloatingHits++
+        } else {
+            lastFloatingPkg = blockedPackage
+            consecutiveFloatingHits = 1
+        }
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+
+        val dismissed = if (isPip) {
+            attemptDismissPictureInPicture(targetRoot, targetBounds, allWindows)
+        } else {
+            attemptCloseFloatingOrPipWindow(
+                targetRoot = targetRoot,
+                targetBounds = targetBounds,
+                allWindows = allWindows
+            )
+        }
+
+        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+        pauseEvictedMediaAudio()
+        if (!dismissed && !isPip) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
+        scheduleBackgroundProcessKill(blockedPackage)
+
+        if (lastNotifiedFloatingPkg != blockedPackage) {
+            lastNotifiedFloatingPkg = blockedPackage
+            showThrottledBlockedAlert(blockedPackage, "Blocked by Freedom. Do what matters.")
+        }
+
+        // If semantic close didn't remove the floating/PiP surface after 2 passes, show ONE steady shield.
+        if (consecutiveFloatingHits >= 2 && !dismissed) {
+            mainHandler.removeCallbacks(floatingWatchdogRunnable)
+            persistentFloatingShieldActive = true
+            overlayManager.showShield(
+                title = "$appLabel Blocked",
+                subtitle = if (isPip) {
+                    "Picture-in-Picture is blocked during your focus session."
+                } else {
+                    "Floating & Mini Windows are blocked during your focus session."
+                },
+                persistent = true,
+                onDismissAction = {
+                    persistentFloatingShieldActive = false
+                    consecutiveFloatingHits = 0
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    scheduleBackgroundProcessKill(blockedPackage)
+                    mainHandler.postDelayed({ recheckActiveWindowsNow() }, 300L)
+                }
+            )
+            return
+        }
+
+        mainHandler.removeCallbacks(floatingWatchdogRunnable)
+        mainHandler.postDelayed(floatingWatchdogRunnable, 220L)
+
+        if (consecutiveFloatingHits == 1) {
+            recordThrottledBlockEvent(
+                sessionId = snapshot.sessionId,
+                blockedPackage = blockedPackage,
+                appLabel = appLabel,
+                reason = if (isPip) "Blocked Picture-in-Picture window" else "Blocked floating / mini window"
+            )
+        }
+    }
+
+    /**
+     * Direct exit for blocked websites and in-app WebViews/Custom Tabs.
+     * Covers the blocked page immediately, returns straight to Home (without stepping page-by-page
+     * through browser history), pauses audio, and schedules background process termination.
+     */
+    private fun enforceQuietWebBlock(
+        blockedPackage: String,
+        reason: String,
+        notificationText: String,
+        snapshot: BlockDecisionEngine.ActiveBlockSnapshot
+    ) {
+        val key = "web:$blockedPackage"
+        if (shouldThrottle(key, 200L)) {
+            scheduleThrottledRecheck(220L)
+            return
+        }
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+        lastLoadedBrowserHosts.remove(blockedPackage)
+
+        overlayManager.showTransitionCover(
+            title = "Site Paused",
+            subtitle = reason,
+            durationMs = 340L
+        )
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+        pauseEvictedMediaAudio()
+        scheduleBackgroundProcessKill(blockedPackage)
+
+        mainHandler.postDelayed({
+            val freshSnap = container.fastStore.readSnapshot()
+            val nowW = System.currentTimeMillis()
+            val nowE = SystemClock.elapsedRealtime()
+            if (!freshSnap.isStillActive(nowW, nowE)) return@postDelayed
+            val activeRoot = runCatching { rootInActiveWindow }.getOrNull() ?: return@postDelayed
+            if (activeRoot.packageName?.toString() != blockedPackage) return@postDelayed
+            val dynamicBrowsers = container.installedAppsProvider.getInstalledBrowserPackages()
+            val checkWeb = BrowserUrlExtractor.inspectWindow(activeRoot, blockedPackage, null, dynamicBrowsers)
+            if (checkWeb.isUrlBarFocused || checkWeb.isBrowserHomeOrHistoryScreen) return@postDelayed
+            val host = checkWeb.extractedHost
+            if (!host.isNullOrBlank()) {
+                val obs = BlockDecisionEngine.ObservedWindow(
+                    packageName = blockedPackage,
+                    extractedHost = host,
+                    extractedFullUrl = checkWeb.extractedFullUrl,
+                    isKnownBrowser = true,
+                    isCustomTabOrWebView = checkWeb.isCustomTabOrWebView,
+                    isUrlBarFocused = false
+                )
+                val reDecision = BlockDecisionEngine.evaluateWindows(
+                    windows = listOf(obs),
+                    snapshot = freshSnap,
+                    domainIndex = container.domainIndex,
+                    ownPackageName = packageName,
+                    dynamicExemptPackages = container.installedAppsProvider.getDynamicExemptPackages(),
+                    nowWallMs = nowW,
+                    nowElapsedRealtimeMs = nowE
+                )
+                if (reDecision is BlockDecisionEngine.Decision.BlockWebsite ||
+                    reDecision is BlockDecisionEngine.Decision.BlockBrowsing
+                ) {
+                    lastLoadedBrowserHosts.remove(blockedPackage)
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+                    pauseEvictedMediaAudio()
+                    scheduleBackgroundProcessKill(blockedPackage)
+                }
+            }
+        }, 280L)
+
+        showThrottledBlockedAlert(blockedPackage, notificationText)
+        recordThrottledBlockEvent(
+            sessionId = snapshot.sessionId,
+            blockedPackage = blockedPackage,
+            appLabel = appLabel,
+            reason = reason
+        )
+    }
+
+    /**
+     * Dedicated full-screen 5-minute continuous Emergency Settings Waiting Room
+     * (ONLY shown when user opens Android Settings during Locked Mode).
+     */
+    private fun enforceSettingsWaitingRoom(
+        blockedPackage: String,
+        matchedRoute: String,
+        snapshot: BlockDecisionEngine.ActiveBlockSnapshot
+    ) {
+        val key = "settings_wait:$blockedPackage"
+        if (shouldThrottle(key, 700L)) return
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+
+        val overlayIntent = Intent(this, BlockOverlayActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            putExtra(BlockOverlayActivity.EXTRA_MODE, BlockOverlayActivity.MODE_SETTINGS_WAITING_ROOM)
+            putExtra(BlockOverlayActivity.EXTRA_BLOCKED_PACKAGE, blockedPackage)
+            putExtra(BlockOverlayActivity.EXTRA_BLOCKED_LABEL, appLabel)
+            putExtra(BlockOverlayActivity.EXTRA_REASON_SUBTITLE, matchedRoute)
+            putExtra(BlockOverlayActivity.EXTRA_SESSION_LABEL, snapshot.label)
+            putExtra(BlockOverlayActivity.EXTRA_STRICT_MODE, snapshot.strictMode)
+        }
+        runCatching { startActivity(overlayIntent) }
+
+        serviceScope.launch {
+            container.repository.recordBlockEvent(
+                sessionId = snapshot.sessionId,
+                packageName = blockedPackage,
+                appLabel = appLabel,
+                reason = "Emergency Settings wait ($matchedRoute)"
+            )
+        }
+    }
+
+    /**
+     * Deduplicated background-process kill running off the AccessibilityService main thread
+     * across rapid staggered passes right as the evicted task leaves the foreground.
+     */
+    private fun scheduleBackgroundProcessKill(targetPackage: String) {
+        if (targetPackage.isBlank() || targetPackage == packageName) return
+        pendingBgKillJobs.remove(targetPackage)?.cancel()
+        val job = serviceScope.launch(Dispatchers.IO) {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@launch
+            kotlinx.coroutines.delay(90L)
+            runCatching { am.killBackgroundProcesses(targetPackage) }
+            kotlinx.coroutines.delay(160L)
+            runCatching { am.killBackgroundProcesses(targetPackage) }
+            kotlinx.coroutines.delay(300L)
+            runCatching { am.killBackgroundProcesses(targetPackage) }
+            pendingBgKillJobs.remove(targetPackage)
+        }
+        pendingBgKillJobs[targetPackage] = job
+    }
+
+    /**
+     * Dismisses Android PiP without coordinate guesses or global navigation actions.
+     * ACTION_DISMISS is attempted on the PiP root; if unavailable, only a semantically
+     * labelled close control in the PiP/overlapping system window is considered.
+     */
+    private fun attemptDismissPictureInPicture(
+        targetRoot: AccessibilityNodeInfo?,
+        targetBounds: Rect?,
+        allWindows: List<AccessibilityWindowInfo>
+    ): Boolean {
+        if (targetRoot != null) {
+            val dismissed = runCatching {
+                targetRoot.performAction(AccessibilityNodeInfo.ACTION_DISMISS)
+            }.getOrDefault(false)
+            if (dismissed) return true
+        }
+        return attemptCloseFloatingOrPipWindow(
+            targetRoot = targetRoot,
+            targetBounds = targetBounds,
+            allWindows = allWindows
+        )
+    }
+
+    /**
+     * Searches the floating/PiP app window and overlapping caption windows for explicitly
+     * labelled close controls only (no unlabeled corner heuristics).
+     */
+    private fun attemptCloseFloatingOrPipWindow(
+        targetRoot: AccessibilityNodeInfo?,
+        targetBounds: Rect?,
+        allWindows: List<AccessibilityWindowInfo>
+    ): Boolean {
+        val density = resources.displayMetrics.density
+        if (targetRoot != null && findAndClickCloseNode(targetRoot)) {
+            return true
+        }
+        if (targetBounds == null) return false
+
+        val expanded = Rect(
+            targetBounds.left - (48 * density).toInt(),
+            (targetBounds.top - (72 * density).toInt()).coerceAtLeast(0),
+            targetBounds.right + (48 * density).toInt(),
+            targetBounds.top + (64 * density).toInt()
+        )
+
+        for (win in allWindows) {
+            val winRoot = runCatching { win.root }.getOrNull() ?: continue
+            val winPkg = winRoot.packageName?.toString().orEmpty()
+            if (winPkg == packageName) continue
+            val winBounds = Rect()
+            win.getBoundsInScreen(winBounds)
+            if (Rect.intersects(expanded, winBounds)) {
+                if (findAndClickCloseNode(winRoot)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun findAndClickCloseNode(root: AccessibilityNodeInfo): Boolean {
+        val closeTokens = listOf(
+            "close", "dismiss", "exit picture-in-picture", "exit freeform",
+            "close window", "close mini", "关闭", "退出"
+        )
+        val closeIdTokens = listOf(
+            "close", "btn_close", "close_btn", "freeform_close",
+            "mini_close", "vivo_freeform_close", "exit_freeform", "dismiss"
+        )
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 80) {
+            val node = queue.removeFirst()
+            visited++
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val text = node.text?.toString()?.lowercase().orEmpty()
+            val resId = node.viewIdResourceName?.lowercase().orEmpty()
+
+            val matchesLabel = closeTokens.any { desc.contains(it) || text == it } ||
+                closeIdTokens.any { resId.contains(it) }
+
+            if (matchesLabel) {
+                var clickable: AccessibilityNodeInfo? = node
+                var hops = 0
+                while (clickable != null && !clickable.isClickable && hops < 3) {
+                    clickable = clickable.parent
+                    hops++
+                }
+                val actionTarget = clickable ?: node
+                val clicked = runCatching {
+                    actionTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }.getOrDefault(false)
+                if (clicked) return true
+            }
+
+            for (i in 0 until node.childCount.coerceAtMost(14)) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
+    }
+
+    private fun clearFloatingShieldAndCounters() {
+        mainHandler.removeCallbacks(floatingWatchdogRunnable)
+        consecutiveFloatingHits = 0
+        lastFloatingPkg = ""
+        lastNotifiedFloatingPkg = ""
+        if (persistentFloatingShieldActive) {
+            overlayManager.dismiss()
+            persistentFloatingShieldActive = false
+        }
+    }
+
+    private fun shouldThrottle(key: String, windowMs: Long): Boolean {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        return synchronized(lastEnforcementTimesMs) {
+            val previous = lastEnforcementTimesMs[key]
+            if (previous != null && nowElapsed - previous < windowMs) {
+                true
+            } else {
+                lastEnforcementTimesMs[key] = nowElapsed
+                // Keep this small even if many different apps are opened during one session.
+                if (lastEnforcementTimesMs.size > 128) {
+                    val cutoff = nowElapsed - 60_000L
+                    lastEnforcementTimesMs.entries.removeAll { it.value < cutoff }
+                }
+                false
+            }
+        }
+    }
+
+    // =========================================================================
+    // Hostname-only website blocking and user-enabled YouTube Study Mode (no search or page-text inspection):
+    //  1. Regain-style Multi-Client YouTube Study Mode (Official YT, Morphe YT, ReVanced, 3P)
+    //     — Cuts unapproved videos only while Study Mode is explicitly enabled.
+    //  2. Explicit website/domain rules for browsers and embedded WebViews.
+    // =========================================================================
+
+    private data class ObservedAppWindow(
+        val packageName: String,
+        val root: AccessibilityNodeInfo,
+        val isPip: Boolean,
+        val bounds: Rect
+    )
+
+    private fun collectVisibleText(root: AccessibilityNodeInfo): List<String> {
+        val result = ArrayList<String>(48)
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 18 || result.size >= 120) return
+            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(result::add)
+            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(result::add)
+            for (index in 0 until minOf(node.childCount, 60)) {
+                val child = runCatching { node.getChild(index) }.getOrNull() ?: continue
+                try {
+                    visit(child, depth + 1)
+                } finally {
+                    runCatching { child.recycle() }
+                }
+                if (result.size >= 120) break
+            }
+        }
+        visit(root, 0)
+        return result
+    }
+
+    private fun extractFocusedSearchQuery(root: AccessibilityNodeInfo): String? {
+        val focused = runCatching {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull() ?: return null
+        return try {
+            focused.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        } finally {
+            runCatching { focused.recycle() }
+        }
+    }
+
+    private fun isRecentApprovedYouTubeWatch(pkg: String): Boolean {
+        if (pkg != lastApprovedYouTubePkg) return false
+        return (SystemClock.elapsedRealtime() - lastApprovedYouTubeTimeMs) < 90_000L
+    }
+
+    private fun isWithinWatchCollapseBackLockout(pkg: String): Boolean {
+        if (pkg != lastWatchCollapseCutPkg) return false
+        return (SystemClock.elapsedRealtime() - lastWatchCollapseCutTimeMs) < 1_500L
+    }
+
+    private fun evaluateAlwaysOnContentProtection(
+        allWindows: List<AccessibilityWindowInfo>,
+        triggerPackage: String?,
+        triggerClassName: String?,
+        contentConfig: ContentProtectionConfig,
+        allowedWebPatterns: Set<String>,
+        strictMode: Boolean,
+        sessionId: Long,
+        screenWidth: Int,
+        screenHeight: Int
+    ) {
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val hasImeWindow = allWindows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val observedApps = ArrayList<ObservedAppWindow>(3)
+
+        for (win in allWindows) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg.isBlank() || pkg == packageName) continue
+            val isPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                win.isInPictureInPictureMode
+            } else {
+                false
+            }
+            val bounds = Rect()
+            win.getBoundsInScreen(bounds)
+            observedApps.add(ObservedAppWindow(pkg, root, isPip, bounds))
+        }
+        if (observedApps.isEmpty() && !triggerPackage.isNullOrBlank() && triggerPackage != packageName) {
+            runCatching { rootInActiveWindow }.getOrNull()?.let { r ->
+                observedApps.add(ObservedAppWindow(triggerPackage, r, false, Rect(0, 0, screenWidth, screenHeight)))
+            }
+        }
+
+        // Check if YouTube was left for Home / another app while an unverified/unapproved video
+        // had just been tapped (catches fast click -> Home background-audio exploit in Morphe YT / ReVanced!)
+        val ytForegroundVisible = observedApps.any { win ->
+            val lbl = container.installedAppsProvider.getAppLabel(win.packageName)
+            YouTubeClientRegistry.identifyClient(win.packageName, lbl) != null
+        }
+        if (contentConfig.youtubeStudyModeEnabled && !ytForegroundVisible) {
+            val pendingPkg = lastUnverifiedYouTubePkg
+            val elapsedSincePending = SystemClock.elapsedRealtime() - lastUnverifiedYouTubeTimeMs
+            if (pendingPkg.isNotBlank() && elapsedSincePending in 0L..25_000L && !isRecentApprovedYouTubeWatch(pendingPkg)) {
+                lastUnverifiedYouTubePkg = ""
+                stopBackgroundYouTubePlayback(pendingPkg, sessionId)
+            }
+        }
+
+        // Fast exit on Launcher / SystemUI / Freedom itself — zero overhead!
+        if (observedApps.isEmpty()) return
+
+        val dynamicExempt = container.installedAppsProvider.getDynamicExemptPackages()
+
+        for (win in observedApps) {
+            val pkg = win.packageName
+            val root = win.root
+            if (pkg in dynamicExempt || pkg == "com.android.systemui") continue
+
+            val appLabel = container.installedAppsProvider.getAppLabel(pkg)
+
+            // Forced SafeSearch applies to the native Google app only; YouTube is never
+            // treated as a search engine and remains unrestricted unless Study Mode is on.
+            if (pkg == GOOGLE_SEARCH_APP_PACKAGE && contentConfig.safeSearchEnabled) {
+                val snippets = collectVisibleText(root)
+                val focusedQuery = extractFocusedSearchQuery(root)
+                when (val decision = SafeSearchEngine.evaluateNativeGoogleApp(
+                    query = focusedQuery,
+                    visibleSnippets = snippets,
+                    config = contentConfig,
+                    strictMode = strictMode
+                )) {
+                    is SafeSearchEngine.NativeGoogleAppDecision.BlockSafeSearchTamper -> {
+                        enforceContentProtectionEviction(
+                            blockedPackage = pkg,
+                            navigateHome = true,
+                            reason = decision.reason,
+                            notificationText = "Google SafeSearch is protected and must remain enabled.",
+                            sessionId = sessionId,
+                            isNativeThirdPartyApp = true
+                        )
+                        return
+                    }
+                    is SafeSearchEngine.NativeGoogleAppDecision.EnforceSafeSearchInBrowser -> {
+                        if (!shouldThrottle("safesearch:$pkg", 1_400L)) {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(decision.enforcedUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (runCatching { startActivity(intent) }.isFailure) {
+                                enforceContentProtectionEviction(
+                                    blockedPackage = pkg,
+                                    navigateHome = true,
+                                    reason = "Google SafeSearch is turned off",
+                                    notificationText = "Google SafeSearch must remain enabled.",
+                                    sessionId = sessionId,
+                                    isNativeThirdPartyApp = true
+                                )
+                            }
+                        }
+                        return
+                    }
+                    is SafeSearchEngine.NativeGoogleAppDecision.ImageSearchActive,
+                    SafeSearchEngine.NativeGoogleAppDecision.None -> Unit
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 0. Always-On Prohibited DRM/OTT Movie & Piracy App Enforcement
+            //    (Netflix, Prime Video, Disney+ Hotstar, JioCinema, Stremio, etc.)
+            //    Strictly preserves all YouTube clients (Official, Morphe, ReVanced,
+            //    NewPipe, LibreTube) for legitimate study & Bhagavatam content.
+            // -----------------------------------------------------------------
+            val nativeOttDecision = ProhibitedOttAndPiracyPolicy.evaluateNativePackage(pkg, appLabel)
+            if (nativeOttDecision.shouldBlock) {
+                enforceContentProtectionEviction(
+                    blockedPackage = pkg,
+                    navigateHome = nativeOttDecision.navigateHome,
+                    reason = nativeOttDecision.reason,
+                    notificationText = nativeOttDecision.notificationText,
+                    sessionId = sessionId,
+                    isNativeThirdPartyApp = true
+                )
+                return
+            }
+
+            // -----------------------------------------------------------------
+            // A. Multi-Client YouTube Study Mode, only when the user explicitly enables it.
+            //    (Official YouTube, Morphe YT, ReVanced/RVX, NewPipe, LibreTube)
+            // -----------------------------------------------------------------
+            val ytClient = YouTubeClientRegistry.identifyClient(pkg, appLabel)
+            // Outside explicitly enabled YouTube Study Mode, never inspect or enforce YouTube playback.
+            // This keeps ordinary YouTube, Shorts, Live, PiP and background playback untouched.
+            if (ytClient != null && contentConfig.youtubeStudyModeEnabled) {
+                // A0. Android System PiP & Third-Party Popup Floating Player Mode (NewPipe/LibreTube):
+                //  - Allowed ONLY for verified approved/subscribed channels; unapproved, unknown, or
+                //    uncertain PiP/Popup players (or Live when disabled) are closed & paused immediately.
+                val isFloatingPopupPlayer = !win.isPip && !hasImeWindow &&
+                    win.bounds.width() in 160..(screenWidth * 0.85f).toInt() &&
+                    win.bounds.height() in 120..(screenHeight * 0.72f).toInt()
+                if (win.isPip || isFloatingPopupPlayer) {
+                    if (contentConfig.youtubeStudyModeEnabled) {
+                        val pipLiveDisallowed = lastApprovedYouTubeWasLive && !contentConfig.youtubeAllowLiveFromApproved
+                        if (!isRecentApprovedYouTubeWatch(pkg) || pipLiveDisallowed) {
+                            stopBackgroundYouTubePlayback(pkg, sessionId, notify = false)
+                            closeYouTubePipWindow(
+                                pkg = pkg,
+                                targetRoot = root,
+                                targetBounds = win.bounds,
+                                allWindows = allWindows,
+                                screenWidth = screenWidth,
+                                screenHeight = screenHeight,
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+                        lastApprovedYouTubeTimeMs = SystemClock.elapsedRealtime()
+                    }
+                    continue
+                }
+
+                val guidedScanActive = YouTubeSubscriptionSyncEngine.canAutoSyncSubscriptions(strictMode) &&
+                    container.fastStore.getGuidedSubscriptionScanUntilMs() > System.currentTimeMillis()
+                val liveAutoSyncActive = YouTubeSubscriptionSyncEngine.canAutoSyncSubscriptions(strictMode) &&
+                    contentConfig.youtubeAutoSyncSubscriptionsEnabled
+
+                val ytSnapshot = YouTubeAccessibilityInspector.inspect(
+                    root = root,
+                    client = ytClient,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    collectSubscriptionRows = guidedScanActive
+                )
+
+                // Automatic YouTube Subscription Sync (Guided "Subscriptions -> All" Scan & Live "Subscribed" detection).
+                // Strictly paused whenever a Locked Mode session is active to prevent bypasses.
+                if (guidedScanActive && ytSnapshot.subscriptionListCandidates.isNotEmpty()) {
+                    val discoveredRows = ytSnapshot.subscriptionListCandidates
+                    serviceScope.launch {
+                        container.repository.enqueueDiscoveredSubscriptions(
+                            candidates = discoveredRows,
+                            isGuidedScan = true
+                        )
+                    }
+                }
+                if ((liveAutoSyncActive || guidedScanActive) && ytSnapshot.isSubscribedToActiveChannel) {
+                    val hasIdentity = !ytSnapshot.activeChannelId.isNullOrBlank() ||
+                        !ytSnapshot.activeChannelHandle.isNullOrBlank() ||
+                        !ytSnapshot.activeChannelTitle.isNullOrBlank()
+                    if (hasIdentity) {
+                        val activeCand = YouTubeSubscriptionSyncEngine.SubscriptionCaptureCandidate(
+                            channelId = ytSnapshot.activeChannelId,
+                            handle = ytSnapshot.activeChannelHandle,
+                            title = ytSnapshot.activeChannelTitle
+                        )
+                        serviceScope.launch {
+                            container.repository.enqueueDiscoveredSubscriptions(
+                                candidates = listOf(activeCand),
+                                isGuidedScan = guidedScanActive
+                            )
+                        }
+                    }
+                }
+
+                var isApprovedYouTubeChannel = false
+
+                if (contentConfig.youtubeStudyModeEnabled) {
+                    val clientDecision = YouTubeStudyEngine.evaluateClientCompatibility(ytClient, strictMode)
+                    if (clientDecision is YouTubeStudyEngine.StudyDecision.BlockPlayback) {
+                        enforceYouTubeInAppVideoCut(
+                            blockedPackage = pkg,
+                            root = root,
+                            cutAction = clientDecision.cutAction,
+                            reason = clientDecision.reason,
+                            notificationText = clientDecision.notificationText,
+                            sessionId = sessionId,
+                            screenWidth = screenWidth,
+                            screenHeight = screenHeight,
+                            miniPlayerBounds = ytSnapshot.miniPlayerBounds
+                        )
+                        return
+                    }
+
+                    val approved = container.fastStore.readApprovedChannelsSnapshot()
+                    val isPlayerScreen = ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.WATCH_PLAYER ||
+                        ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.LIVE_PLAYER ||
+                        ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.SHORTS_PLAYER ||
+                        ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.MINI_PLAYER
+
+                    val nowElapsedMs = SystemClock.elapsedRealtime()
+                    val resolution = if (isPlayerScreen) {
+                        ytVerificationTracker.evaluateCurrentPlayback(
+                            activeVideoId = ytSnapshot.activeVideoId,
+                            extractedChannelId = ytSnapshot.activeChannelId,
+                            observedHandle = ytSnapshot.activeChannelHandle,
+                            observedDisplayTitle = ytSnapshot.activeChannelTitle,
+                            observedVideoTitle = ytSnapshot.activeVideoTitle,
+                            persistedVideoToChannelMap = approved.videoToChannelIdCache,
+                            nowMs = nowElapsedMs,
+                            observedCandidateHandles = ytSnapshot.candidateChannelHandles,
+                            observedCandidateTitles = ytSnapshot.candidateChannelTitles
+                        )
+                    } else {
+                        ytVerificationTracker.clearActiveSession()
+                        null
+                    }
+
+                    // If the user switched to a different video, IMMEDIATELY invalidate prior approval
+                    // so the previous video's identity NEVER carries over to the new video!
+                    if (resolution != null && resolution.videoSwitched &&
+                        ytSnapshot.screenMode != YouTubeStudyEngine.ScreenMode.MINI_PLAYER &&
+                        lastApprovedYouTubePkg == pkg
+                    ) {
+                        lastApprovedYouTubePkg = ""
+                        lastApprovedYouTubeSessionKey = ""
+                        lastApprovedYouTubeWasLive = false
+                    }
+
+                    // Kick off at most ONE non-blocking IO lookup if a canonical videoId needs verification
+                    resolution?.shouldStartAsyncLookupForVideoId?.let { vidToVerify ->
+                        launchVideoChannelVerification(vidToVerify)
+                    }
+
+                    val currentAttribution = resolution?.attribution
+                    val hasMatchingSessionKey = !resolution?.sessionKey.isNullOrBlank() &&
+                        lastApprovedYouTubeSessionKey.isNotEmpty() &&
+                        resolution?.sessionKey == lastApprovedYouTubeSessionKey
+                    val withinShortHeaderlessGrace = (nowElapsedMs - lastApprovedYouTubeTimeMs) in 0L..12_000L
+                    val sameApprovedSession = isRecentApprovedYouTubeWatch(pkg) && (
+                        hasMatchingSessionKey ||
+                            (resolution?.sessionKey.isNullOrBlank() &&
+                                (ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.MINI_PLAYER ||
+                                    ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.LIVE_PLAYER) &&
+                                withinShortHeaderlessGrace)
+                        )
+
+                    // Track how long WATCH_PLAYER has stayed UNKNOWN without attribution so newly
+                    // opened screens get a brief 1.6s Litho hydration grace, after which persistent
+                    // unknown/uncertain playback fails closed instead of playing unapproved videos.
+                    val isWatchEmptyUnknown = ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.WATCH_PLAYER &&
+                        currentAttribution?.status == YouTubeStudyEngine.ChannelAttributionStatus.UNKNOWN &&
+                        currentAttribution.videoId.isNullOrBlank() &&
+                        currentAttribution.observedHandle.isNullOrBlank() &&
+                        currentAttribution.observedDisplayTitle.isNullOrBlank() &&
+                        currentAttribution.observedCandidateHandles.isEmpty() &&
+                        currentAttribution.observedCandidateTitles.isEmpty() &&
+                        !sameApprovedSession
+                    val failClosedOnUnknownWatch = if (isWatchEmptyUnknown) {
+                        if (firstUnknownYouTubeWatchPkg != pkg || firstUnknownYouTubeWatchSinceMs == 0L) {
+                            firstUnknownYouTubeWatchPkg = pkg
+                            firstUnknownYouTubeWatchSinceMs = nowElapsedMs
+                            mainHandler.removeCallbacks(trailingContentRecheckRunnable)
+                            mainHandler.postDelayed(trailingContentRecheckRunnable, 600L)
+                            false
+                        } else {
+                            (nowElapsedMs - firstUnknownYouTubeWatchSinceMs) >= 1_600L
+                        }
+                    } else {
+                        if (firstUnknownYouTubeWatchPkg == pkg) {
+                            firstUnknownYouTubeWatchPkg = ""
+                            firstUnknownYouTubeWatchSinceMs = 0L
+                        }
+                        false
+                    }
+
+                    val playbackDecision = YouTubeStudyEngine.evaluateActivePlayback(
+                        screenMode = ytSnapshot.screenMode,
+                        detectedChannelId = currentAttribution?.verifiedChannelId,
+                        detectedHandle = ytSnapshot.activeChannelHandle,
+                        detectedChannelTitle = ytSnapshot.activeChannelTitle,
+                        approved = approved,
+                        config = contentConfig,
+                        strictMode = strictMode,
+                        lastApprovedWatchActive = sameApprovedSession,
+                        attribution = currentAttribution,
+                        failClosedOnUnknownWatch = failClosedOnUnknownWatch
+                    )
+
+                    // Update approved vs unverified tracking strictly from verified/honest decision
+                    if (isPlayerScreen) {
+                        val candidateHandles = buildList {
+                            ytSnapshot.activeChannelHandle?.let(::add)
+                            addAll(ytSnapshot.candidateChannelHandles)
+                        }
+                        val candidateTitles = buildList {
+                            ytSnapshot.activeChannelTitle?.let(::add)
+                            addAll(ytSnapshot.candidateChannelTitles)
+                        }
+                        val confirmedApproved = playbackDecision is YouTubeStudyEngine.StudyDecision.Allow &&
+                            (currentAttribution?.status == YouTubeStudyEngine.ChannelAttributionStatus.VERIFIED ||
+                                (currentAttribution?.videoId == null && approved.matchesAnyAttribution(
+                                    channelId = currentAttribution?.verifiedChannelId,
+                                    handles = candidateHandles,
+                                    titles = candidateTitles
+                                )))
+                        val continuedApprovedSession = playbackDecision is YouTubeStudyEngine.StudyDecision.Allow &&
+                            sameApprovedSession &&
+                            (ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.MINI_PLAYER ||
+                                ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.LIVE_PLAYER ||
+                                ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.WATCH_PLAYER)
+                        if (confirmedApproved) {
+                            isApprovedYouTubeChannel = true
+                            lastApprovedYouTubePkg = pkg
+                            lastApprovedYouTubeSessionKey = resolution?.sessionKey.orEmpty()
+                            lastApprovedYouTubeWasLive = ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.LIVE_PLAYER
+                            lastApprovedYouTubeTimeMs = nowElapsedMs
+                            if (lastUnverifiedYouTubePkg == pkg) lastUnverifiedYouTubePkg = ""
+                        } else if (continuedApprovedSession) {
+                            isApprovedYouTubeChannel = true
+                            lastApprovedYouTubeTimeMs = nowElapsedMs
+                            if (lastUnverifiedYouTubePkg == pkg) lastUnverifiedYouTubePkg = ""
+                        } else {
+                            if (lastApprovedYouTubePkg == pkg) {
+                                lastApprovedYouTubePkg = ""
+                                lastApprovedYouTubeSessionKey = ""
+                                lastApprovedYouTubeWasLive = false
+                            }
+                            lastUnverifiedYouTubePkg = pkg
+                            lastUnverifiedYouTubeTimeMs = nowElapsedMs
+                        }
+                    }
+
+                    when (playbackDecision) {
+                        is YouTubeStudyEngine.StudyDecision.BlockPlayback -> {
+                            // MINI_PLAYER is allowed ONLY for verified approved/subscribed channels
+                            // and blocked immediately for unapproved, unknown, or uncertain channels.
+                            if (lastApprovedYouTubePkg == pkg) {
+                                lastApprovedYouTubePkg = ""
+                                lastApprovedYouTubeSessionKey = ""
+                                lastApprovedYouTubeWasLive = false
+                            }
+                            enforceYouTubeInAppVideoCut(
+                                blockedPackage = pkg,
+                                root = root,
+                                cutAction = playbackDecision.cutAction,
+                                reason = playbackDecision.reason,
+                                notificationText = playbackDecision.notificationText,
+                                sessionId = sessionId,
+                                screenWidth = screenWidth,
+                                screenHeight = screenHeight,
+                                miniPlayerBounds = ytSnapshot.miniPlayerBounds
+                            )
+                            return
+                        }
+
+                        is YouTubeStudyEngine.StudyDecision.NeedsVideoChannelVerification -> {
+                            launchVideoChannelVerification(playbackDecision.videoId)
+                            lastUnverifiedYouTubePkg = pkg
+                            lastUnverifiedYouTubeTimeMs = nowElapsedMs
+                        }
+
+                        YouTubeStudyEngine.StudyDecision.Allow -> Unit
+                    }
+
+                    // Fast swipe-down BEFORE buffering finishes guard:
+                    // If user tapped an unverified video and immediately swiped down into the bottom
+                    // miniplayer before its controls finished rendering, check live miniplayer bounds
+                    // right away or run ONE bounded 360ms follow-up re-scan once controls settle.
+                    if (ytSnapshot.screenMode == YouTubeStudyEngine.ScreenMode.FEED_OR_SEARCH &&
+                        lastUnverifiedYouTubePkg == pkg &&
+                        !isRecentApprovedYouTubeWatch(pkg)
+                    ) {
+                        val elapsed = SystemClock.elapsedRealtime() - lastUnverifiedYouTubeTimeMs
+                        if (elapsed in 0L..4_500L) {
+                            val liveMiniBounds = YouTubeAccessibilityInspector.findLiveMiniPlayerBounds(
+                                root = root,
+                                screenWidth = screenWidth,
+                                screenHeight = screenHeight
+                            )
+                            if (liveMiniBounds != null) {
+                                enforceYouTubeInAppVideoCut(
+                                    blockedPackage = pkg,
+                                    root = root,
+                                    cutAction = YouTubeStudyEngine.PlaybackCutAction.CLOSE_MINIPLAYER_ONLY,
+                                    reason = "Fast swipe-down unverified miniplayer stopped",
+                                    notificationText = "Video stopped — channel not in your Study Mode allowlist.",
+                                    sessionId = sessionId,
+                                    screenWidth = screenWidth,
+                                    screenHeight = screenHeight,
+                                    miniPlayerBounds = liveMiniBounds
+                                )
+                                return
+                            }
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastMiniRecheckScheduledAtMs > 500L) {
+                                lastMiniRecheckScheduledAtMs = nowMs
+                                mainHandler.postDelayed({ recheckActiveWindowsNow() }, 360L)
+                            }
+                        }
+                    }
+                }
+
+                // YouTube content is governed only by the explicit Study Mode policy above.
+                // No always-on semantic, thumbnail, visual, or mature-media enforcement here.
+                continue
+            }
+
+            // -----------------------------------------------------------------
+            // B. Browsers and embedded WebViews — hostname/domain website rules only.
+            //    Search queries, result titles, and visible page text are never inspected.
+            // -----------------------------------------------------------------
+            val classForWindow = if (pkg == triggerPackage) triggerClassName else null
+            val dynamicBrowsers = container.installedAppsProvider.getInstalledBrowserPackages()
+            val isGoogleApp = BrowserUrlExtractor.isGoogleAppPackage(pkg)
+            val isKnownBrowserOrGoogle = BrowserUrlExtractor.isBrowserPackage(pkg, dynamicBrowsers) || isGoogleApp
+            val rawWebInfo = BrowserUrlExtractor.inspectWindow(root, pkg, classForWindow, dynamicBrowsers)
+            val webInfo = resolveEffectiveWebInspection(pkg, rawWebInfo, SystemClock.elapsedRealtime())
+            val isBrowserOrWeb = isKnownBrowserOrGoogle ||
+                webInfo.isCustomTabOrWebView ||
+                !webInfo.extractedHost.isNullOrBlank()
+
+            if (isBrowserOrWeb) {
+                // Native Google Search is never inspected: typing/searching must not trigger blocking.
+                // A genuine embedded web page is still checked by its actual hostname.
+                if (isGoogleApp && !webInfo.isCustomTabOrWebView) continue
+
+                // While the user is actively typing in the browser address bar, avoid premature
+                // autocomplete-URL evictions until they submit/load the page.
+                if (webInfo.isKnownBrowser && webInfo.isUrlBarFocused) {
+                    continue
+                }
+                val rawUrl = webInfo.rawUrlWithQuery ?: webInfo.extractedFullUrl
+                val extractedHost = webInfo.extractedHost
+                val fullUrl = webInfo.extractedFullUrl ?: rawUrl
+
+                // Force SafeSearch for supported browser search engines at all times.
+                // YouTube is not in the provider rules and is governed only by Study Mode.
+                if (contentConfig.safeSearchEnabled && !rawUrl.isNullOrBlank()) {
+                    when (val safeDecision = SafeSearchEngine.evaluateUrl(
+                        rawUrl = rawUrl,
+                        config = contentConfig,
+                        strictMode = true,
+                        rules = container.fastStore.getSafeSearchRules()
+                    )) {
+                        is SafeSearchEngine.Decision.EnforceRedirect -> {
+                            if (!shouldThrottle("safesearch:$pkg", 1_400L)) {
+                                val safeIntent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse(safeDecision.enforcedUrl)
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                if (runCatching { startActivity(safeIntent) }.isFailure) {
+                                    enforceContentProtectionEviction(
+                                        blockedPackage = pkg,
+                                        navigateHome = true,
+                                        reason = "SafeSearch could not be enforced for ${safeDecision.providerName}",
+                                        notificationText = "SafeSearch must remain enabled.",
+                                        sessionId = sessionId
+                                    )
+                                }
+                            }
+                            return
+                        }
+                        is SafeSearchEngine.Decision.BlockSettingsTamper -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = false,
+                                reason = safeDecision.reason,
+                                notificationText = "SafeSearch settings are protected.",
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+                        is SafeSearchEngine.Decision.BlockImageSearch,
+                        is SafeSearchEngine.Decision.BlockUnverifiedSearchEngine,
+                        is SafeSearchEngine.Decision.Compliant,
+                        SafeSearchEngine.Decision.NotASearchUrl -> Unit
+                    }
+                }
+
+                val isUserAllowlisted = !extractedHost.isNullOrBlank() &&
+                    DomainBlockMatcher.isAllowedByWebsiteAllowlist(
+                        extractedHost,
+                        fullUrl,
+                        allowedWebPatterns
+                    )
+
+                // B1. Direct YouTube Links & Mobile Web YouTube in Browsers / In-App WebViews (when Study Mode is ON)
+                if (contentConfig.youtubeStudyModeEnabled && !rawUrl.isNullOrBlank()) {
+                    val approved = container.fastStore.readApprovedChannelsSnapshot()
+                    when (val ytUrlDecision = YouTubeStudyEngine.evaluateDirectYouTubeUrl(
+                        rawUrl = rawUrl,
+                        approved = approved,
+                        config = contentConfig,
+                        strictMode = strictMode
+                    )) {
+                        is YouTubeStudyEngine.StudyDecision.BlockPlayback -> {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = false,
+                                reason = ytUrlDecision.reason,
+                                notificationText = ytUrlDecision.notificationText,
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+
+                        is YouTubeStudyEngine.StudyDecision.NeedsVideoChannelVerification -> {
+                            val vid = ytUrlDecision.videoId
+                            val urlRes = ytVerificationTracker.evaluateCurrentPlayback(
+                                activeVideoId = vid,
+                                extractedChannelId = null,
+                                observedHandle = null,
+                                observedDisplayTitle = null,
+                                observedVideoTitle = null,
+                                persistedVideoToChannelMap = approved.videoToChannelIdCache,
+                                nowMs = SystemClock.elapsedRealtime()
+                            )
+                            if (urlRes.attribution.status == YouTubeStudyEngine.ChannelAttributionStatus.FAILED) {
+                                enforceContentProtectionEviction(
+                                    blockedPackage = pkg,
+                                    navigateHome = false,
+                                    reason = "YouTube video channel verification failed (${urlRes.attribution.failureReason ?: "unverified"})",
+                                    notificationText = "Video blocked — channel identity could not be verified.",
+                                    sessionId = sessionId
+                                )
+                                return
+                            }
+                            if (strictMode) {
+                                enforceContentProtectionEviction(
+                                    blockedPackage = pkg,
+                                    navigateHome = false,
+                                    reason = "Verifying YouTube video channel (fail-closed in Strict Mode)",
+                                    notificationText = "Verifying channel identity — retry once verified.",
+                                    sessionId = sessionId
+                                )
+                            }
+                            urlRes.shouldStartAsyncLookupForVideoId?.let { launchVideoChannelVerification(it) }
+                            if (strictMode) return
+                        }
+
+                        YouTubeStudyEngine.StudyDecision.Allow -> Unit
+                    }
+                }
+
+                // B4. Browser/WebView URL enforcement (hostname and explicit path rules only).
+                //     Anti-bounce guard: ONLY skip DOM eviction on genuine empty browser chrome
+                //     (New Tab, History, Bookmarks, Downloads) with NO active scrolled WebView.
+                //     Never skip when a browser merely auto-hid its URL bar while scrolling a webpage!
+                val shouldSkipIdleBrowserChrome = isKnownBrowserOrGoogle &&
+                    !isGoogleApp &&
+                    extractedHost.isNullOrBlank() &&
+                    (webInfo.isBrowserHomeOrHistoryScreen || !webInfo.isCustomTabOrWebView)
+                if (shouldSkipIdleBrowserChrome) {
+                    continue
+                }
+                // Mobile-web YouTube Study Mode check when browsing m.youtube.com/youtube.com in a browser
+                if (contentConfig.youtubeStudyModeEnabled &&
+                    !extractedHost.isNullOrBlank() &&
+                    (extractedHost == "youtube.com" || extractedHost.endsWith(".youtube.com"))
+                ) {
+                val pageSnippets = BrowserUrlExtractor.collectCombinedContentEvidence(
+                    root = root,
+                    displayWidth = screenWidth,
+                    displayHeight = screenHeight,
+                    maxPageSnippets = 44,
+                    maxCards = 18,
+                    maxTotalEvidence = 64
+                ).mergedEvidence
+
+                    val isLiveLikePage = pageSnippets.any { s ->
+                        YouTubeAccessibilityInspector.isLivePlayerIndicator("", s, s)
+                    }
+                    val isWatchLikePage = isLiveLikePage || pageSnippets.any { s ->
+                        s.equals("Subscribe", ignoreCase = true) ||
+                            s.equals("Subscribed", ignoreCase = true) ||
+                            s.equals("Comments", ignoreCase = true)
+                    }
+                    if (isLiveLikePage && !contentConfig.youtubeAllowLiveFromApproved) {
+                        enforceContentProtectionEviction(
+                            blockedPackage = pkg,
+                            navigateHome = false,
+                            reason = "YouTube mobile-web Live stream blocked by Study Mode",
+                            notificationText = "Live streams are blocked by Freedom Study Mode.",
+                            sessionId = sessionId
+                        )
+                        return
+                    }
+                    if (isWatchLikePage) {
+                        val approved = container.fastStore.readApprovedChannelsSnapshot()
+                        val anyApprovedMatch = pageSnippets.any { s ->
+                            val (_, canonicalCid) = YouTubeAccessibilityInspector.extractCanonicalIdsFromText(s)
+                            approved.matchesAttribution(
+                                channelId = canonicalCid,
+                                handle = YouTubeStudyEngine.normalizeHandle(s),
+                                channelTitle = s
+                            )
+                        }
+                        if (!anyApprovedMatch) {
+                            enforceContentProtectionEviction(
+                                blockedPackage = pkg,
+                                navigateHome = false,
+                                reason = if (isLiveLikePage) {
+                                    "Unapproved YouTube mobile-web Live stream blocked by Study Mode"
+                                } else {
+                                    "Unapproved YouTube mobile-web video blocked by Study Mode"
+                                },
+                                notificationText = "Only approved channels can play in Study Mode.",
+                                sessionId = sessionId
+                            )
+                            return
+                        }
+                    }
+                }
+
+                // Always-On Prohibited DRM/OTT, FMHY, Redirect & Piracy Mirror Enforcement
+                // (Netflix, Prime Video, Hotstar, amazon.*/gp/video, fmhy.*, github.com/fmhy,
+                //  reddit.com/r/FREEMEDIAHECKYEAH, OTT WebViews, & rotating piracy mirrors;
+                //  strictly preserves YouTube for approved study & Bhagavatam channels!)
+                if (!isUserAllowlisted) {
+                    val ottPiracyDecision = ProhibitedOttAndPiracyPolicy.evaluateWebOrWebView(
+                        host = extractedHost,
+                        fullUrl = fullUrl ?: rawUrl,
+                    )
+                    if (ottPiracyDecision.shouldBlock) {
+                        if (!extractedHost.isNullOrBlank() &&
+                            ottPiracyDecision.blockType == ProhibitedOttAndPiracyPolicy.BlockType.PROHIBITED_PIRACY_WEB
+                        ) {
+                            val normHost = DomainBlockMatcher.normalizeDomain(extractedHost)
+                            if (normHost != null) {
+                                val hash64 = DomainBlockMatcher.fnv1a64(normHost)
+                                container.domainIndex.addAutoLearnedHash(WebsiteCategory.TV_VIDEO, hash64)
+                                serviceScope.launch {
+                                    container.repository.recordAutoLearnedDomainHash(hash64, WebsiteCategory.TV_VIDEO)
+                                }
+                            }
+                        }
+                        enforceContentProtectionEviction(
+                            blockedPackage = pkg,
+                            navigateHome = ottPiracyDecision.navigateHome,
+                            reason = ottPiracyDecision.reason,
+                            notificationText = ottPiracyDecision.notificationText,
+                            sessionId = sessionId,
+                            isNativeThirdPartyApp = isGoogleApp
+                        )
+                        return
+                    }
+                }
+
+            } else {
+                // Native apps are governed by the user's explicit app blocklists and focus sessions.
+                // No AI, visual, semantic, or automatic in-app content scanning is performed.
+                continue
+            }
+        }
+    }
+
+    private fun enforceYouTubeInAppVideoCut(
+        blockedPackage: String,
+        root: AccessibilityNodeInfo?,
+        cutAction: YouTubeStudyEngine.PlaybackCutAction,
+        reason: String,
+        notificationText: String,
+        sessionId: Long,
+        screenWidth: Int,
+        screenHeight: Int,
+        miniPlayerBounds: Rect? = null,
+        blockedVideoId: String? = null,
+        blockedVideoTitle: String? = null
+    ) {
+        val key = "ytcut:$blockedPackage:${cutAction.name}"
+        val throttleMs = if (cutAction == YouTubeStudyEngine.PlaybackCutAction.EXIT_SEARCH_RESULTS) 500L else 340L
+        if (shouldThrottle(key, throttleMs)) {
+            scheduleThrottledRecheck(throttleMs + 40L)
+            return
+        }
+
+        // For any playback cut (Watch, Mini-Player, Shorts, PiP, Evict), immediately quarantine
+        // the video and terminate the OS MediaSession BEFORE performing UI collapse so playback
+        // never leaks into background audio, mini-player, PiP, or Back-navigation re-entry!
+        if (cutAction != YouTubeStudyEngine.PlaybackCutAction.EXIT_SEARCH_RESULTS) {
+            BlockedPlaybackQuarantine.recordBlockedPlayback(
+                packageName = blockedPackage,
+                videoId = blockedVideoId,
+                title = blockedVideoTitle,
+                reason = reason,
+                nowElapsedMs = SystemClock.elapsedRealtime()
+            )
+            FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+        }
+
+        when (cutAction) {
+            YouTubeStudyEngine.PlaybackCutAction.CLOSE_WATCH_AND_MINIPLAYER -> {
+                YouTubeAccessibilityInspector.tryPauseActiveVideo(root)
+                // Anti-bounce lockout: if Watch was JUST collapsed (<1.5s ago), do NOT press Back
+                // a second time immediately, but ALWAYS schedule a follow-up recheck once the
+                // lockout clears so repeatedly reopening an unapproved video NEVER stays open!
+                if (!isWithinWatchCollapseBackLockout(blockedPackage)) {
+                    lastWatchCollapseCutPkg = blockedPackage
+                    lastWatchCollapseCutTimeMs = SystemClock.elapsedRealtime()
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                } else {
+                    scheduleThrottledRecheck(450L)
+                }
+                scheduleMiniPlayerClosePasses(blockedPackage, screenWidth, screenHeight, miniPlayerBounds)
+            }
+
+            YouTubeStudyEngine.PlaybackCutAction.CLOSE_MINIPLAYER_ONLY -> {
+                YouTubeAccessibilityInspector.tryPauseActiveVideo(root)
+                val closed = YouTubeAccessibilityInspector.tryCloseMiniPlayer(root, screenWidth, screenHeight)
+                if (!closed) {
+                    val liveBounds = miniPlayerBounds
+                        ?: YouTubeAccessibilityInspector.findLiveMiniPlayerBounds(root, screenWidth, screenHeight)
+                    stopBackgroundYouTubePlayback(blockedPackage, sessionId, notify = false)
+                    scheduleMiniPlayerClosePasses(blockedPackage, screenWidth, screenHeight, liveBounds)
+                }
+            }
+
+            YouTubeStudyEngine.PlaybackCutAction.EXIT_SHORTS_TO_HOME -> {
+                val switchedTab = YouTubeAccessibilityInspector.tryNavigateShortsToHome(
+                    root = root,
+                    screenHeight = screenHeight,
+                    screenWidth = screenWidth
+                )
+                if (!switchedTab) {
+                    stopBackgroundYouTubePlayback(blockedPackage, sessionId, notify = false)
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                }
+            }
+
+            YouTubeStudyEngine.PlaybackCutAction.EXIT_SEARCH_RESULTS -> {
+                if (!isWithinWatchCollapseBackLockout(blockedPackage)) {
+                    lastWatchCollapseCutPkg = blockedPackage
+                    lastWatchCollapseCutTimeMs = SystemClock.elapsedRealtime()
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                } else {
+                    scheduleThrottledRecheck(300L)
+                }
+            }
+
+            YouTubeStudyEngine.PlaybackCutAction.CLOSE_PIP_WINDOW -> {
+                // True PiP teardown: locate floating PiP window and dismiss it directly (never bare Back!)
+                val allWindows = runCatching { windows }.getOrDefault(emptyList())
+                val pipWindow = allWindows.firstOrNull { w ->
+                    val wRoot = runCatching { w.root }.getOrNull()
+                    val pkgMatch = wRoot?.packageName?.toString() == blockedPackage
+                    if (!pkgMatch) return@firstOrNull false
+                    val b = Rect()
+                    w.getBoundsInScreen(b)
+                    b.width() in 1..(screenWidth * 0.72f).toInt() &&
+                        b.height() in 1..(screenHeight * 0.55f).toInt()
+                }
+                if (pipWindow != null) {
+                    val b = Rect()
+                    pipWindow.getBoundsInScreen(b)
+                    attemptDismissPictureInPicture(
+                        targetRoot = runCatching { pipWindow.root }.getOrNull() ?: root,
+                        targetBounds = b,
+                        allWindows = allWindows
+                    )
+                }
+                stopBackgroundYouTubePlayback(blockedPackage, sessionId, notify = false)
+            }
+
+            YouTubeStudyEngine.PlaybackCutAction.EVICT_CLIENT_HOME -> {
+                stopBackgroundYouTubePlayback(blockedPackage, sessionId, notify = false)
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                scheduleBackgroundProcessKill(blockedPackage)
+            }
+        }
+
+        showThrottledBlockedAlert(blockedPackage, notificationText)
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+        recordThrottledBlockEvent(
+            sessionId = sessionId,
+            blockedPackage = blockedPackage,
+            appLabel = appLabel,
+            reason = reason
+        )
+    }
+
+    /**
+     * Immediately stops background audio playback (e.g., Morphe YT / ReVanced / YouTube Premium
+     * when the user taps an unapproved video and immediately presses Home before it finishes loading).
+     */
+    private fun stopBackgroundYouTubePlayback(
+        ytPackage: String,
+        sessionId: Long,
+        notify: Boolean = true
+    ) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            runCatching {
+                val now = SystemClock.uptimeMillis()
+                am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                am.dispatchMediaKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                am.dispatchMediaKeyEvent(KeyEvent(now + 40, now + 40, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+                am.dispatchMediaKeyEvent(KeyEvent(now + 40, now + 60, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+            }
+            // Grab transient audio focus briefly so background players immediately yield & pause
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setOnAudioFocusChangeListener { }
+                        .build()
+                    am.requestAudioFocus(req)
+                    mainHandler.postDelayed({ runCatching { am.abandonAudioFocusRequest(req) } }, 450L)
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                }
+            }
+        }
+        scheduleBackgroundProcessKill(ytPackage)
+
+        if (notify) {
+            FreedomBlockNotifier.showBlockedAlert(
+                context = this,
+                message = "Unverified background YouTube playback stopped by Freedom."
+            )
+            val container = (applicationContext as? FreedomApplication)?.container ?: return
+            val appLabel = container.installedAppsProvider.getAppLabel(ytPackage)
+            serviceScope.launch {
+                container.repository.recordBlockEvent(
+                    sessionId = sessionId,
+                    packageName = ytPackage,
+                    appLabel = appLabel,
+                    reason = "Unverified background YouTube playback stopped"
+                )
+            }
+        }
+    }
+
+    /**
+     * Rapidly clicks YouTube / Morphe YT's bottom miniplayer Close ("×") button right after
+     * collapsing a blocked Watch player so video & audio stop completely INSIDE the app.
+     * Re-scans the LIVE Accessibility tree on every pass to locate the freshly rendered
+     * miniplayer bar coordinates (never relies solely on stale Watch-screen bounds!).
+     */
+    private fun scheduleMiniPlayerClosePasses(
+        ytPackage: String,
+        screenWidth: Int,
+        screenHeight: Int,
+        fallbackMiniBounds: Rect? = null
+    ) {
+        val delays = longArrayOf(120L, 280L, 500L)
+        var miniPlayerConfirmedClosed = false
+        for ((idx, delayMs) in delays.withIndex()) {
+            mainHandler.postDelayed({
+                if (miniPlayerConfirmedClosed) return@postDelayed
+                val activeRoot = runCatching { rootInActiveWindow }.getOrNull() ?: return@postDelayed
+                if (activeRoot.packageName?.toString() != ytPackage) return@postDelayed
+
+                val closed = YouTubeAccessibilityInspector.tryCloseMiniPlayer(activeRoot, screenWidth, screenHeight)
+                if (closed) {
+                    miniPlayerConfirmedClosed = true
+                    return@postDelayed
+                }
+
+                val liveBounds = YouTubeAccessibilityInspector.findLiveMiniPlayerBounds(
+                    root = activeRoot,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                ) ?: if (idx == 0) fallbackMiniBounds else null
+
+                if (liveBounds == null) {
+                    if (idx >= 1) miniPlayerConfirmedClosed = true
+                    return@postDelayed
+                }
+
+                YouTubeAccessibilityInspector.tryPauseActiveVideo(activeRoot)
+
+                if (idx == delays.lastIndex) {
+                    FreedomNotificationListenerService.terminateMediaSessionForPackage(ytPackage)
+                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am != null) {
+                        runCatching {
+                            val now = SystemClock.uptimeMillis()
+                            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                            am.dispatchMediaKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                            am.dispatchMediaKeyEvent(KeyEvent(now + 40, now + 40, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+                            am.dispatchMediaKeyEvent(KeyEvent(now + 40, now + 60, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+                        }
+                    }
+                }
+            }, delayMs)
+        }
+    }
+
+    /**
+     * Safety net: if a YouTube client enters Picture-in-Picture with an unapproved video,
+     * immediately terminates MediaSession and dismisses/closes the PiP window so playback
+     * cannot continue in the corner.
+     */
+    private fun closeYouTubePipWindow(
+        pkg: String,
+        targetRoot: AccessibilityNodeInfo?,
+        targetBounds: Rect,
+        allWindows: List<AccessibilityWindowInfo>,
+        screenWidth: Int,
+        screenHeight: Int,
+        sessionId: Long
+    ) {
+        val key = "ytpip:$pkg"
+        if (shouldThrottle(key, 360L)) {
+            scheduleThrottledRecheck(400L)
+            return
+        }
+
+        BlockedPlaybackQuarantine.recordBlockedPlayback(
+            packageName = pkg,
+            reason = "Blocked YouTube PiP playback",
+            nowElapsedMs = SystemClock.elapsedRealtime()
+        )
+        FreedomNotificationListenerService.terminateMediaSessionForPackage(pkg)
+
+        // Use the same system-safe PiP dismissal path as focus-session app blocking.
+        // Do not drag across the display: that can interact with system navigation/shade UI.
+        attemptDismissPictureInPicture(
+            targetRoot = targetRoot,
+            targetBounds = targetBounds,
+            allWindows = allWindows
+        )
+
+        showThrottledBlockedAlert(pkg, "Unapproved YouTube PiP playback stopped by Freedom.")
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(pkg)
+        recordThrottledBlockEvent(
+            sessionId = sessionId,
+            blockedPackage = pkg,
+            appLabel = appLabel,
+            reason = "Unapproved YouTube PiP stopped"
+        )
+    }
+
+    /**
+     * Direct exit for explicit content/website protection rules: immediately covers the outgoing
+     * frame, exits straight to Home (never stepping page-by-page with Back), pauses audio,
+     * kills background processes, and verifies once after transition settles.
+     */
+    private fun enforceContentProtectionEviction(
+        blockedPackage: String,
+        navigateHome: Boolean,
+        reason: String,
+        notificationText: String,
+        sessionId: Long,
+        isNativeThirdPartyApp: Boolean = false
+    ) {
+        val key = "cp:$blockedPackage"
+        if (shouldThrottle(key, 200L)) {
+            mainHandler.removeCallbacks(evictionFollowUpRecheckRunnable)
+            mainHandler.postDelayed(evictionFollowUpRecheckRunnable, 220L)
+            return
+        }
+
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
+        lastLoadedBrowserHosts.remove(blockedPackage)
+
+        overlayManager.showTransitionCover(
+            title = "$appLabel Paused",
+            subtitle = reason,
+            durationMs = 340L
+        )
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
+        pauseEvictedMediaAudio()
+        scheduleBackgroundProcessKill(blockedPackage)
+
+        mainHandler.removeCallbacks(evictionFollowUpRecheckRunnable)
+        mainHandler.postDelayed(evictionFollowUpRecheckRunnable, 280L)
+
+        showThrottledBlockedAlert(blockedPackage, notificationText)
+
+        recordThrottledBlockEvent(
+            sessionId = sessionId,
+            blockedPackage = blockedPackage,
+            appLabel = appLabel,
+            reason = reason
+        )
+    }
+
+    /**
+     * Launches a bounded, non-blocking IO lookup for [videoId] with timeout safety.
+     * Binds the result to [videoId] via [ytVerificationTracker] and discards any stale
+     * completion if the user already switched to a different video.
+     */
+    private fun launchVideoChannelVerification(videoId: String) {
+        val cleanVid = videoId.trim()
+        if (!YouTubeStudyEngine.isValidVideoId(cleanVid)) return
+        val container = (applicationContext as? FreedomApplication)?.container ?: return
+        serviceScope.launch {
+            var resolvedCid: String? = null
+            var failureReason: String? = null
+            try {
+                resolvedCid = withTimeoutOrNull(8_000L) {
+                    container.repository.verifyAndCacheDirectVideoChannel(cleanVid)
+                }
+                if (resolvedCid == null) {
+                    failureReason = "Timed out or unresolvable channel metadata"
+                }
+            } catch (e: Exception) {
+                failureReason = e.message ?: "Verification error"
+            }
+            val completion = ytVerificationTracker.completeAsyncLookup(
+                videoId = cleanVid,
+                resolvedChannelId = resolvedCid,
+                failureReason = failureReason,
+                nowMs = SystemClock.elapsedRealtime()
+            )
+            // Discard stale results completely if the user switched videos before completion!
+            if (completion.appliedToCurrentVideo) {
+                mainHandler.post { recheckActiveWindowsNow() }
+            }
+        }
+    }
+
+    /**
+     * Resolves actual Android display dimensions from WindowManager / DisplayMetrics —
+     * NEVER inferred from AccessibilityNodeInfo root bounds (which may only cover a partial window).
+     */
+    private fun getActualDisplayDimensions(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val bounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+
+    override fun onInterrupt() {
+        mainHandler.removeCallbacks(floatingWatchdogRunnable)
+        mainHandler.removeCallbacks(throttledEnforcementRecheckRunnable)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterTimeAndScreenReceiver()
+        mainHandler.removeCallbacksAndMessages(null)
+        ytVerificationTracker.clearAllCache()
+        if (::overlayManager.isInitialized) {
+            overlayManager.dismiss()
+        }
+        _isRunning.value = false
+        if (instance === this) instance = null
+        serviceScope.cancel()
+    }
+
+    companion object {
+        private const val GOOGLE_SEARCH_APP_PACKAGE = "com.google.android.googlequicksearchbox"
+        @Volatile
+        private var instance: FreedomAccessibilityService? = null
+
+            private set
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        fun triggerImmediateWindowCheck() {
+            val svc = instance ?: return
+            svc.mainHandler.post { svc.recheckActiveWindowsNow() }
+        }
+
+        fun isApprovedYouTubeSessionActive(pkg: String): Boolean {
+            val svc = instance ?: return false
+            return svc.isRecentApprovedYouTubeWatch(pkg)
+        }
+
+        fun requestStopUnapprovedYouTubeAudio(pkg: String) {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.stopBackgroundYouTubePlayback(pkg, sessionId = 0L, notify = true)
+            }
+        }
+
+        fun onScheduleTransitionUpdated(nextTransitionWallMs: Long) {
+            val svc = instance ?: return
+            svc.mainHandler.post { svc.armNextScheduleTransitionTimer(nextTransitionWallMs) }
+        }
+
+    }
+}
