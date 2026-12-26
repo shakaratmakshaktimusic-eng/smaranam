@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "generatedAtEpochMs": 1798301703283,
+  "generatedAtUtc": "2026-12-26T16:15:03.283Z",
+  "model": "manual-bootstrap",
+  "providers": [
+    {
+      "id": "cleanbrowsing_family",
+      "dotHostname": "family-filter-dns.cleanbrowsing.org",
+      "sources": [
+        "https://cleanbrowsing.org/filters/"
+      ]
+    },
+    {
+      "id": "adguard_family",
+      "dotHostname": "family.adguard-dns.com",
+      "sources": [
+        "https://adguard-dns.io/en/public-dns.html"
+      ]
+    },
+    {
+      "id": "cloudflare_family",
+      "dotHostname": "family.cloudflare-dns.com",
+      "sources": [
+        "https://developers.cloudflare.com/1.1.1.1/setup/"
+      ]
+    }
+  ]
+}
