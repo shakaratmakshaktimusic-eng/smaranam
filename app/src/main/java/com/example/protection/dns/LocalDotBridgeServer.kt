@@ -2,6 +2,7 @@ package com.example.protection.dns
 
 import com.example.domain.CompactDomainIndex
 import com.example.domain.DomainBlockMatcher
+import com.example.domain.ProhibitedOttAndPiracyPolicy
 import com.example.domain.WebsiteCategory
 import java.io.Closeable
 import java.net.InetAddress
@@ -38,8 +39,7 @@ class LocalDotBridgeServer(
     private val domainIndex: CompactDomainIndex? = null,
     private val customBlockedDomainsProvider: () -> Set<String> = { emptySet() },
     private val allowedWebPatternsProvider: () -> Set<String> = { emptySet() },
-    private val alwaysOnCategories: Set<WebsiteCategory> =
-        setOf(WebsiteCategory.ADULT, WebsiteCategory.TV_VIDEO)
+    private val alwaysOnCategories: Set<WebsiteCategory> = setOf(WebsiteCategory.ADULT)
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
@@ -104,13 +104,17 @@ class LocalDotBridgeServer(
         )
         if (!isAllowlisted) {
             val categoryMatch = domainIndex?.containsDomain(question.name, alwaysOnCategories)
+            val prohibitedOttOrPiracy = ProhibitedOttAndPiracyPolicy.evaluateHostAndPath(
+                host = question.name,
+                fullUrl = question.name
+            ).shouldBlock
             val customMatch = runCatching {
                 DomainBlockMatcher.findMatchingBlockedDomain(
                     question.name,
                     customBlockedDomainsProvider()
                 )
             }.getOrNull()
-            if (categoryMatch != null || customMatch != null) {
+            if (categoryMatch != null || prohibitedOttOrPiracy || customMatch != null) {
                 return DnsMessageCodec.synthesizeErrorResponse(query, DnsMessageCodec.RCODE_NXDOMAIN)
             }
         }
