@@ -919,6 +919,7 @@ class FreedomAccessibilityService : AccessibilityService() {
      * Covers the blocked page immediately, returns straight to Home (without stepping page-by-page
      * through browser history), pauses audio, and schedules background process termination.
      */
+    @Suppress("UNUSED_PARAMETER")
     private fun enforceQuietWebBlock(
         blockedPackage: String,
         reason: String,
@@ -930,56 +931,12 @@ class FreedomAccessibilityService : AccessibilityService() {
             scheduleThrottledRecheck(220L)
             return
         }
-
-        val container = (applicationContext as? FreedomApplication)?.container ?: return
-        val appLabel = container.installedAppsProvider.getAppLabel(blockedPackage)
         lastLoadedBrowserHosts.remove(blockedPackage)
 
-        // Quietly return to the previous page; never show a branded block screen or alert.
+        // Quiet blocking: leave the rejected browser page without an overlay, notification,
+        // app termination, audio manipulation, or app-process killing.
         performGlobalAction(GLOBAL_ACTION_BACK)
-
-        mainHandler.postDelayed({
-            val freshSnap = container.fastStore.readSnapshot()
-            val nowW = System.currentTimeMillis()
-            val nowE = SystemClock.elapsedRealtime()
-            if (!freshSnap.isStillActive(nowW, nowE)) return@postDelayed
-            val activeRoot = runCatching { rootInActiveWindow }.getOrNull() ?: return@postDelayed
-            if (activeRoot.packageName?.toString() != blockedPackage) return@postDelayed
-            val dynamicBrowsers = container.installedAppsProvider.getInstalledBrowserPackages()
-            val checkWeb = BrowserUrlExtractor.inspectWindow(activeRoot, blockedPackage, null, dynamicBrowsers)
-            if (checkWeb.isUrlBarFocused || checkWeb.isBrowserHomeOrHistoryScreen) return@postDelayed
-            val host = checkWeb.extractedHost
-            if (!host.isNullOrBlank()) {
-                val obs = BlockDecisionEngine.ObservedWindow(
-                    packageName = blockedPackage,
-                    extractedHost = host,
-                    extractedFullUrl = checkWeb.extractedFullUrl,
-                    isKnownBrowser = true,
-                    isCustomTabOrWebView = checkWeb.isCustomTabOrWebView,
-                    isUrlBarFocused = false,
-                    rawUrlWithQuery = checkWeb.rawUrlWithQuery
-                )
-                val reDecision = BlockDecisionEngine.evaluateWindows(
-                    windows = listOf(obs),
-                    snapshot = freshSnap,
-                    domainIndex = container.domainIndex,
-                    ownPackageName = packageName,
-                    dynamicExemptPackages = container.installedAppsProvider.getDynamicExemptPackages(),
-                    nowWallMs = nowW,
-                    nowElapsedRealtimeMs = nowE
-                )
-                if (reDecision is BlockDecisionEngine.Decision.BlockWebsite ||
-                    reDecision is BlockDecisionEngine.Decision.BlockBrowsing
-                ) {
-                    lastLoadedBrowserHosts.remove(blockedPackage)
-                    performGlobalAction(GLOBAL_ACTION_HOME)
-                    FreedomNotificationListenerService.terminateMediaSessionForPackage(blockedPackage)
-                    pauseEvictedMediaAudio()
-                    scheduleBackgroundProcessKill(blockedPackage)
-                }
-            }
-        }, 280L)
-
+        mainHandler.postDelayed({ recheckActiveWindowsNow() }, 280L)
     }
 
     /**
@@ -1732,7 +1689,7 @@ class FreedomAccessibilityService : AccessibilityService() {
                             emergencyImageSearchBlock = emergencyImageSearchBlock,
                             allowedWebPatterns = allowedWebPatterns,
                             customBlockedDomains = customBlocked,
-                            alwaysOnCategories = setOf(WebsiteCategory.ADULT, WebsiteCategory.TV_VIDEO)
+                            alwaysOnCategories = setOf(WebsiteCategory.ADULT)
                         )
                     )
                     when (webDecision) {
