@@ -182,10 +182,14 @@ class CoordinatorAndLifecycleTest {
         assertTrue(xmlNoComments.contains(".protection.dns.DnsOnlyVpnService"))
         assertTrue(xmlNoComments.contains(".ui.SmaranamSettingsTileService"))
 
+        assertFalse(
+            "Smaranam must stay hidden from the launcher",
+            xmlNoComments.contains("<category android:name=\\"android.intent.category.LAUNCHER\\" />")
+        )
         assertTrue(
-            "MainActivity must be launchable from the Android app drawer",
-            xmlNoComments.contains("<action android:name=\\"android.intent.action.MAIN\\" />") &&
-                xmlNoComments.contains("<category android:name=\\"android.intent.category.LAUNCHER\\" />")
+            "App info must expose the in-app settings entry",
+            xmlNoComments.contains("<action android:name=\\"android.intent.action.APPLICATION_PREFERENCES\\" />") &&
+                xmlNoComments.contains("<category android:name=\\"android.intent.category.DEFAULT\\" />")
         )
     }
 }
