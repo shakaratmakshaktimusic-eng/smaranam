@@ -125,8 +125,6 @@ class MainActivity : ComponentActivity() {
 private fun FreedomAppRoot(viewModel: FreedomViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    var currentTab by rememberSaveable { mutableStateOf(FreedomTab.TODAY) }
-    var showContentProtection by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { msg ->
@@ -134,25 +132,11 @@ private fun FreedomAppRoot(viewModel: FreedomViewModel) {
         }
     }
 
-    val mood = when {
-        uiState.isStrictModeActive -> BackdropMood.LOCKED
-        uiState.isSessionActive -> BackdropMood.ACTIVE
-        else -> BackdropMood.CALM
-    }
-
-    ForestGlassBackdrop(mood = mood) {
+    ForestGlassBackdrop(mood = BackdropMood.CALM) {
         Scaffold(
             containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                if (!showContentProtection) {
-                    FreedomBottomNavBar(
-                        currentTab = currentTab,
-                        onSelectTab = { currentTab = it }
-                    )
-                }
-            }
+            snackbarHost = { SnackbarHost(snackbarHostState) }
         ) { innerPadding ->
             Box(
                 modifier = Modifier
@@ -160,105 +144,18 @@ private fun FreedomAppRoot(viewModel: FreedomViewModel) {
                     .statusBarsPadding()
                     .padding(innerPadding)
             ) {
-                if (showContentProtection) {
-                    YouTubeStudyManagerView(
-                        uiState = uiState,
-                        channelLookupFlow = viewModel.channelLookupState,
-                        subscriptionSyncFlow = viewModel.subscriptionSyncState,
-                        onToggleStudyMode = { viewModel.setYouTubeStudyModeEnabled(it) },
-                        onToggleAllowShorts = { viewModel.setYouTubeAllowShorts(it) },
-                        onToggleAllowLive = { viewModel.setYouTubeAllowLive(it) },
-                        onToggleAutoSyncSubscriptions = { viewModel.setYouTubeAutoSyncSubscriptions(it) },
-                        onStartGuidedSubscriptionScan = { viewModel.startGuidedSubscriptionScan() },
-                        onStopGuidedSubscriptionScan = { viewModel.stopGuidedSubscriptionScan() },
-                        onImportSubscriptionsCsv = { viewModel.importSubscriptionsCsvFromUri(it) },
-                        onSaveApiKey = { viewModel.saveYouTubeDataApiKey(it) },
-                        onLookupChannel = { viewModel.lookupYouTubeChannel(it) },
-                        onVerifyManualChannelId = { viewModel.verifyManualYouTubeChannelId(it) },
-                        onSelectSearchCandidate = { viewModel.selectSearchCandidateForConfirmation(it) },
-                        onConfirmApproveChannel = { viewModel.confirmApproveYouTubeChannel(it) },
-                        onRemoveApprovedChannel = { viewModel.removeApprovedYouTubeChannel(it) },
-                        onResetLookup = { viewModel.resetChannelLookup() },
-                        onBack = {
-                            viewModel.resetChannelLookup()
-                            showContentProtection = false
-                        }
-                    )
-                } else {
-                    // Smooth, critically-damped directional tab transitions (zero rubbery bounce)
-                    AnimatedContent(
-                        targetState = currentTab,
-                        transitionSpec = {
-                            val movingRight = targetState.ordinal >= initialState.ordinal
-                            val enterOffset: (Int) -> Int = { fullWidth ->
-                                if (movingRight) fullWidth / 14 else -fullWidth / 14
-                            }
-                            val exitOffset: (Int) -> Int = { fullWidth ->
-                                if (movingRight) -fullWidth / 18 else fullWidth / 18
-                            }
-                            (slideInHorizontally(
-                                animationSpec = FreedomMotion.SlideOffsetSpec,
-                                initialOffsetX = enterOffset
-                            ) + fadeIn(animationSpec = FreedomMotion.FastFadeIn)) togetherWith (slideOutHorizontally(
-                                animationSpec = FreedomMotion.SlideOffsetSpec,
-                                targetOffsetX = exitOffset
-                            ) + fadeOut(animationSpec = FreedomMotion.FastFadeOut))
-                        },
-                        label = "freedom_main_tabs"
-                    ) { tab ->
-                        when (tab) {
-                            FreedomTab.TODAY -> FocusHomeScreen(
-                                uiState = uiState,
-                                remainingMillisFlow = viewModel.remainingMillis,
-                                onStartSessionClick = { currentTab = FreedomTab.SESSIONS },
-                                onStopSession = { viewModel.stopActiveSession() },
-                                onOpenSessions = { currentTab = FreedomTab.SESSIONS }
-                            )
-
-                            FreedomTab.SESSIONS -> SessionsScreen(
-                                uiState = uiState,
-                                onStartSessionNow = { label, blocklistId, minutes, strict ->
-                                    viewModel.startSessionNow(label, blocklistId, minutes, strict)
-                                    currentTab = FreedomTab.TODAY
-                                },
-                                onScheduleLater = { name, blocklistId, startMs, endMs, strict ->
-                                    viewModel.scheduleSessionLater(name, blocklistId, startMs, endMs, strict)
-                                },
-                                onSaveRecurring = { viewModel.saveRecurringSchedule(it) },
-                                onToggleSchedule = { sched, enabled -> viewModel.toggleSchedule(sched, enabled) },
-                                onDeleteSchedule = { viewModel.deleteSchedule(it) },
-                                onNavigateToBlocklists = { currentTab = FreedomTab.BLOCKLISTS }
-                            )
-
-                            FreedomTab.BLOCKLISTS -> BlocklistsScreen(
-                                uiState = uiState,
-                                onSaveBlocklist = { id, name, fullBrowsing, cats, apps, onSuccess ->
-                                    viewModel.saveBlocklistProfile(id, name, fullBrowsing, cats, apps, onSuccess)
-                                },
-                                onDeleteBlocklist = { viewModel.deleteBlocklistProfile(it) },
-                                onAddAllowedWebsite = { viewModel.addAllowedWebsite(it) },
-                                onRemoveAllowedWebsite = { viewModel.removeAllowedWebsite(it) },
-                                onAddCustomBlockedWebsite = { viewModel.addCustomBlockedWebsite(it) },
-                                onRemoveCustomBlockedWebsite = { viewModel.removeCustomBlockedWebsite(it) },
-                                onOpenContentProtection = { showContentProtection = true }
-                            )
-
-                            FreedomTab.SETTINGS -> SettingsScreen(
-                                uiState = uiState,
-                                permissionChecker = viewModel.permissionChecker,
-                                onSetThemeMode = { viewModel.setThemeMode(it) },
-                                onSetLockedModeDefault = { viewModel.setLockedModeDefault(it) },
-                                onRunDotDiagnostic = { viewModel.runDotDiagnostic() },
-                                onRefreshDnsStatus = { viewModel.refreshDnsStatus() },
-                            )
-                        }
-                    }
-                }
+                SettingsScreen(
+                    uiState = uiState,
+                    permissionChecker = viewModel.permissionChecker,
+                    onRunDotDiagnostic = { viewModel.runDotDiagnostic() },
+                    onRefreshDnsStatus = { viewModel.refreshDnsStatus() },
+                    onUpdateFilterListsNow = { viewModel.updateFilterListsNow() },
+                    onSetFilterUpdateFrequency = { viewModel.setFilterUpdateFrequency(it) }
+                )
             }
         }
     }
 }
-
 /**
  * Floating frosted glass 4-tab bottom dock with GPU-translated sliding active capsule
  * (zero layout invalidations during tab switches).
