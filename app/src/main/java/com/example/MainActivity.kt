@@ -1,10 +1,17 @@
 package com.example
 
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -71,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.FreedomViewModel
+import com.example.protection.dns.DnsOnlyVpnService
 import com.example.ui.screens.BlocklistsScreen
 import com.example.ui.screens.SessionsScreen
 import com.example.ui.screens.SettingsScreen
@@ -102,16 +110,48 @@ private val DockCapsuleShape = RoundedCornerShape(20.dp)
 class MainActivity : ComponentActivity() {
 
     private val viewModel: FreedomViewModel by viewModels()
+    private lateinit var vpnConsentLauncher: ActivityResultLauncher<Intent>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vpnConsentLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            if (result.resultCode == Activity.RESULT_OK) startDnsVpnService()
+        }
         enableEdgeToEdge()
         setContent {
             val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
             FreedomTheme(themeMode = themeMode) {
-                FreedomAppRoot(viewModel = viewModel)
+                FreedomAppRoot(
+                    viewModel = viewModel,
+                    onStartDnsVpn = { requestDnsVpnStart() },
+                    onStopDnsVpn = { stopDnsVpnService() }
+                )
             }
         }
+    }
+
+    private fun requestDnsVpnStart() {
+        val consentIntent = VpnService.prepare(this)
+        if (consentIntent != null) {
+            vpnConsentLauncher.launch(consentIntent)
+        } else {
+            startDnsVpnService()
+        }
+    }
+
+    private fun startDnsVpnService() {
+        val intent = Intent(this, DnsOnlyVpnService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(this, intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopDnsVpnService() {
+        stopService(Intent(this, DnsOnlyVpnService::class.java))
     }
 
     override fun onResume() {
@@ -122,8 +162,14 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun FreedomAppRoot(viewModel: FreedomViewModel) {
+private fun FreedomAppRoot(
+    viewModel: FreedomViewModel,
+    onStartDnsVpn: () -> Unit,
+    onStopDnsVpn: () -> Unit
+) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val isDnsVpnActive by DnsOnlyVpnService.isRunning.collectAsStateWithLifecycle()
+    val isUsingIspFallback by DnsOnlyVpnService.usingIspFallback.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -150,7 +196,11 @@ private fun FreedomAppRoot(viewModel: FreedomViewModel) {
                     onRunDotDiagnostic = { viewModel.runDotDiagnostic() },
                     onRefreshDnsStatus = { viewModel.refreshDnsStatus() },
                     onUpdateFilterListsNow = { viewModel.updateFilterListsNow() },
-                    onSetFilterUpdateFrequency = { viewModel.setFilterUpdateFrequency(it) }
+                    onSetFilterUpdateFrequency = { viewModel.setFilterUpdateFrequency(it) },
+                    isDnsVpnActive = isDnsVpnActive,
+                    isUsingIspFallback = isUsingIspFallback,
+                    onStartDnsVpn = onStartDnsVpn,
+                    onStopDnsVpn = onStopDnsVpn
                 )
             }
         }
