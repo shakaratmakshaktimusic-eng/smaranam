@@ -21,4 +21,4 @@ Universal on-device AI research belongs in the separate [Smaranam](https://githu
 
 ## Development
 
-Build and test with the repository's Android Gradle wrapper and GitHub Actions workflow. Physical-device testing is required for AccessibilityService enforcement, scheduled sessions, reboot recovery, allowlist editing and YouTube Study Mode.
+Build and test with the repository's Android Gradle wrapper and GitHub Actions workflow. Physical-device testing is required for AccessibilityService enforcement, scheduled sessions, reboot recovery, allowlist editing and YouTube Study Mode. The `Publish direct debug APK` workflow also publishes a directly downloadable `.apk` asset under GitHub Releases for this branch; it is a debug-signed test build.
