@@ -1,8 +1,10 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -111,9 +113,20 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: FreedomViewModel by viewModels()
     private lateinit var vpnConsentLauncher: ActivityResultLauncher<Intent>
+    private lateinit var notificationPermissionLauncher: ActivityResultLauncher<String>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        notificationPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) launchVpnConsent()
+            else android.widget.Toast.makeText(
+                this,
+                "Allow notifications so Android can show the active DNS protection status.",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
         vpnConsentLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
@@ -133,6 +146,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestDnsVpnStart() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        launchVpnConsent()
+    }
+
+    private fun launchVpnConsent() {
         val consentIntent = VpnService.prepare(this)
         if (consentIntent != null) {
             vpnConsentLauncher.launch(consentIntent)
