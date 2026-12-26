@@ -67,58 +67,12 @@ object DnsProviders {
         isEmergencyIsp = false
     )
 
-    @Volatile
-    private var hostnameOverrides: Map<String, String> = emptyMap()
+    val CLEANBROWSING_FAMILY: DnsProviderSpec = CLEANBROWSING_FAMILY_BASE
+    val ADGUARD_FAMILY: DnsProviderSpec = ADGUARD_FAMILY_BASE
+    val CLOUDFLARE_FAMILY: DnsProviderSpec = CLOUDFLARE_FAMILY_BASE
 
-    val CLEANBROWSING_FAMILY: DnsProviderSpec
-        get() = CLEANBROWSING_FAMILY_BASE.withCurrentHostname()
-
-    val ADGUARD_FAMILY: DnsProviderSpec
-        get() = ADGUARD_FAMILY_BASE.withCurrentHostname()
-
-    val CLOUDFLARE_FAMILY: DnsProviderSpec
-        get() = CLOUDFLARE_FAMILY_BASE.withCurrentHostname()
-
-    val ALL_FILTERED_PROVIDERS: List<DnsProviderSpec>
-        get() = listOf(CLEANBROWSING_FAMILY, ADGUARD_FAMILY, CLOUDFLARE_FAMILY)
-
-    /**
-     * Installs a fully validated directory's hostname overrides. Capability flags and provider
-     * identities remain defined by the app; remote data can only change the DoT hostname.
-     */
-    @Synchronized
-    fun installHostnameOverrides(overrides: Map<String, String>): Boolean {
-        val allowedIds = setOf(CLEANBROWSING_FAMILY_ID, ADGUARD_FAMILY_ID, CLOUDFLARE_FAMILY_ID)
-        if (overrides.keys != allowedIds) return false
-        val sanitized = LinkedHashMap<String, String>()
-        for ((id, rawHost) in overrides) {
-            val host = rawHost.trim().trimEnd('.').lowercase(Locale.ROOT)
-            val suffix = when (id) {
-                CLEANBROWSING_FAMILY_ID -> "cleanbrowsing.org"
-                ADGUARD_FAMILY_ID -> "adguard-dns.com"
-                CLOUDFLARE_FAMILY_ID -> "cloudflare-dns.com"
-                else -> return false
-            }
-            if (host.length !in 1..253 || !host.endsWith(".$suffix") ||
-                host.split('.').any { label ->
-                    label.isEmpty() || label.length > 63 ||
-                        !label.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"))
-                }
-            ) return false
-            sanitized[id] = host
-        }
-        if (sanitized.isEmpty()) return false
-        hostnameOverrides = sanitized.toMap()
-        return true
-    }
-
-    @Synchronized
-    fun clearHostnameOverrides() {
-        hostnameOverrides = emptyMap()
-    }
-
-    private fun DnsProviderSpec.withCurrentHostname(): DnsProviderSpec =
-        copy(dotHostname = hostnameOverrides[id] ?: dotHostname)
+    val ALL_FILTERED_PROVIDERS: List<DnsProviderSpec> =
+        listOf(CLEANBROWSING_FAMILY, ADGUARD_FAMILY, CLOUDFLARE_FAMILY)
 
     fun byId(id: String?): DnsProviderSpec? {
         if (id.isNullOrBlank()) return null

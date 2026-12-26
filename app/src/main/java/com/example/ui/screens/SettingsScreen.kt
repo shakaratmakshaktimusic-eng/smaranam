@@ -53,7 +53,6 @@ fun SettingsScreen(
     onAddAllowedWebsite: (String) -> Unit,
     onRemoveAllowedWebsite: (String) -> Unit,
     isDnsVpnActive: Boolean,
-    isUsingIspFallback: Boolean,
     onStartDnsVpn: () -> Unit,
     onStopDnsVpn: () -> Unit,
     modifier: Modifier = Modifier
@@ -197,23 +196,17 @@ fun SettingsScreen(
                 GlassCard(contentPadding = PaddingValues(18.dp)) {
                     Text(
                         text = if (isDnsVpnActive) {
-                            if (isUsingIspFallback) "Active • ISP DNS fallback in use" else "Active • filtered DNS"
+                            "Active • DNS protection running"
                         } else {
                             "Off • device DNS is not routed through Smaranam"
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = when {
-                            !isDnsVpnActive -> g.textSecondary
-                            isUsingIspFallback -> g.lockedAmber
-                            else -> g.shieldActive
-                        }
+                        color = if (isDnsVpnActive) g.shieldActive else g.textSecondary
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = if (isUsingIspFallback) {
-                            "Filtered providers are unavailable. Smaranam is using the phone's current network DNS so ordinary browsing can continue. Accessibility keeps image-search restrictions active, but ISP DNS cannot guarantee SafeSearch or domain filtering."
-                        } else if (isDnsVpnActive) {
-                            "DNS requests routed through the tunnel are checked by local adult/OTT/piracy lists and SafeSearch rewriting, then forwarded to a healthy filtered DNS-over-TLS provider."
+                        text = if (isDnsVpnActive) {
+                            "DNS requests remain routed through Smaranam. Local website rules and SafeSearch rewriting are applied before DNS responses are returned."
                         } else {
                             "Start the DNS tunnel to route Android DNS traffic through Smaranam. Android will ask for VPN consent before activating it."
                         },

@@ -194,40 +194,22 @@ class CoordinatorAndLifecycleTest {
     }
 
     @Test
-    fun providerDirectoryMayChangeHostnamesButCannotChangeProviderIdentityOrCapabilities() {
-        val original = DnsProviders.ALL_FILTERED_PROVIDERS.associate { it.id to it.dotHostname }
-        val proposed = mapOf(
-            DnsProviders.CLEANBROWSING_FAMILY_ID to "family-alt.cleanbrowsing.org",
-            DnsProviders.ADGUARD_FAMILY_ID to "family-alt.adguard-dns.com",
-            DnsProviders.CLOUDFLARE_FAMILY_ID to "family-alt.cloudflare-dns.com"
+    @Test
+    fun filteredProviderHostnames_areFixedInTheAppAndKeepTheirCapabilities() {
+        assertEquals("family-filter-dns.cleanbrowsing.org", DnsProviders.CLEANBROWSING_FAMILY.dotHostname)
+        assertEquals("family.adguard-dns.com", DnsProviders.ADGUARD_FAMILY.dotHostname)
+        assertEquals("family.cloudflare-dns.com", DnsProviders.CLOUDFLARE_FAMILY.dotHostname)
+
+        assertTrue(DnsProviders.CLEANBROWSING_FAMILY.safeSearchGuaranteed)
+        assertTrue(DnsProviders.ADGUARD_FAMILY.safeSearchGuaranteed)
+        assertFalse(DnsProviders.CLOUDFLARE_FAMILY.safeSearchGuaranteed)
+        assertEquals(
+            setOf(
+                DnsProviders.CLEANBROWSING_FAMILY_ID,
+                DnsProviders.ADGUARD_FAMILY_ID,
+                DnsProviders.CLOUDFLARE_FAMILY_ID
+            ),
+            DnsProviders.ALL_FILTERED_PROVIDERS.map { it.id }.toSet()
         )
-        try {
-            assertFalse(
-                DnsProviders.installHostnameOverrides(
-                    proposed + (DnsProviders.ADGUARD_FAMILY_ID to "attacker.example")
-                )
-            )
-            assertTrue(DnsProviders.installHostnameOverrides(proposed))
-            val updated = DnsProviders.ALL_FILTERED_PROVIDERS.associateBy { it.id }
-            assertEquals(proposed[DnsProviders.CLEANBROWSING_FAMILY_ID], updated[DnsProviders.CLEANBROWSING_FAMILY_ID]?.dotHostname)
-            assertEquals(proposed[DnsProviders.ADGUARD_FAMILY_ID], updated[DnsProviders.ADGUARD_FAMILY_ID]?.dotHostname)
-            assertEquals(proposed[DnsProviders.CLOUDFLARE_FAMILY_ID], updated[DnsProviders.CLOUDFLARE_FAMILY_ID]?.dotHostname)
-
-            // Remote metadata cannot downgrade or upgrade the locally defined filtering claims.
-            assertTrue(updated.getValue(DnsProviders.CLEANBROWSING_FAMILY_ID).safeSearchGuaranteed)
-            assertTrue(updated.getValue(DnsProviders.ADGUARD_FAMILY_ID).safeSearchGuaranteed)
-            assertFalse(updated.getValue(DnsProviders.CLOUDFLARE_FAMILY_ID).safeSearchGuaranteed)
-            assertEquals(
-                original.keys,
-                updated.keys
-            )
-
-            val selector = DnsUpstreamSelector()
-            selector.updateProviders(updated.values.toList())
-            assertEquals(proposed[DnsProviders.CLEANBROWSING_FAMILY_ID],
-                selector.providers.first { it.id == DnsProviders.CLEANBROWSING_FAMILY_ID }.dotHostname)
-        } finally {
-            assertTrue(DnsProviders.installHostnameOverrides(original))
-        }
     }
 }

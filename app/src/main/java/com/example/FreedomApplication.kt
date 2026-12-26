@@ -10,10 +10,8 @@ import com.example.data.repository.InstalledAppsProvider
 import com.example.data.sync.FilterListSyncEngine
 import com.example.domain.CompactDomainIndex
 import com.example.protection.coordinator.DnsHealthCheckJobService
-import com.example.protection.coordinator.DnsProviderDirectoryJobService
 import com.example.protection.coordinator.FilterListSyncJobService
 import com.example.protection.coordinator.ProtectionModeCoordinator
-import com.example.protection.dns.DnsProviderDirectorySync
 import com.example.protection.dns.DnsResponseCache
 import com.example.protection.dns.DnsUpstreamSelector
 import com.example.protection.dns.DotClient
@@ -52,12 +50,6 @@ class FreedomContainer(app: Application) {
         preferredProviderId = fastStore.getPreferredDnsProviderId()
     )
     val dotHealthMonitor: DotHealthMonitor = DotHealthMonitor(dotClient = DotClient())
-    val dnsProviderDirectorySync: DnsProviderDirectorySync = DnsProviderDirectorySync(
-        context = app,
-        healthMonitor = dotHealthMonitor,
-        selector = dnsUpstreamSelector,
-        responseCache = dnsResponseCache
-    )
     val privateDnsStatusMonitor: PrivateDnsStatusMonitor = PrivateDnsStatusMonitor(
         context = app,
         onNetworkChanged = {
@@ -85,10 +77,6 @@ class FreedomContainer(app: Application) {
         if (now - fastStore.getLastDnsHealthProbeMs() < DNS_HEALTH_INTERVAL_MS) return false
         protectionModeCoordinator.runHealthProbeCycle()
         fastStore.setLastDnsHealthProbeMs(now)
-        if (dnsUpstreamSelector.allFilteredProvidersUnreachable()) {
-            // Emergency discovery is separately backoff-limited by DnsProviderDirectorySync.
-            dnsProviderDirectorySync.refreshIfDue(force = true)
-        }
         protectionModeCoordinator.refreshNow()
         return true
     }
@@ -116,10 +104,7 @@ class FreedomApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // Apply the last verified endpoint directory before constructing the DNS selector.
-        DnsProviderDirectorySync.restoreCached(this)
         container = FreedomContainer(this)
-        runCatching { DnsProviderDirectoryJobService.schedule(this) }
         runCatching { DnsHealthCheckJobService.schedule(this) }
         runCatching { container.privateDnsStatusMonitor.start() }
         runCatching { container.protectionModeCoordinator.start() }
@@ -129,8 +114,6 @@ class FreedomApplication : Application() {
         appScope.launch {
             runCatching { container.repository.initialize() }
             runCatching { container.runDnsHealthProbeIfDue() }
-            // The Gemini-backed hostname directory is checked at most every 90 days.
-            runCatching { container.dnsProviderDirectorySync.refreshIfDue() }
             runCatching { container.protectionModeCoordinator.refreshNow() }
         }
     }

@@ -48,6 +48,9 @@ class DnsUpstreamSelector(
     @Volatile
     private var currentPreferredId: String = activeProviderId
 
+    // Starts only when every filtered provider has crossed the unreachable threshold.
+    private var allFilteredUnavailableSinceMs: Long? = null
+
     @Synchronized
     fun updateProviders(updated: List<DnsProviderSpec>) {
         require(updated.map { it.id }.toSet() == providers.map { it.id }.toSet()) {
@@ -59,6 +62,7 @@ class DnsUpstreamSelector(
         activeProviderId = providers.firstOrNull { it.id == currentPreferredId }?.id
             ?: providers.firstOrNull()?.id
             ?: DnsProviders.EMERGENCY_ISP_ID
+        allFilteredUnavailableSinceMs = null
     }
 
     @Synchronized
@@ -112,6 +116,7 @@ class DnsUpstreamSelector(
                 }
             }
         }
+        updateAllFilteredUnavailableSinceLocked(now)
         reselectActiveLocked(now)
     }
 
@@ -138,6 +143,7 @@ class DnsUpstreamSelector(
                 state.health = DnsHealthState.DEGRADED
             }
         }
+        updateAllFilteredUnavailableSinceLocked(now)
         reselectActiveLocked(now)
     }
 
@@ -190,8 +196,17 @@ class DnsUpstreamSelector(
         states.mapValues { it.value.health }
 
     @Synchronized
-    fun allFilteredProvidersUnreachable(): Boolean =
-        providers.isNotEmpty() && providers.all { states[it.id]?.health == DnsHealthState.UNREACHABLE }
+    fun allFilteredProvidersUnreachable(): Boolean = allFilteredProvidersUnreachableLocked()
+
+    /** True only after every filtered upstream has stayed unreachable for the full grace period. */
+    @Synchronized
+    fun isEmergencyIspFallbackReady(): Boolean {
+        val unavailableSince = allFilteredUnavailableSinceMs ?: return false
+        val now = clockMs()
+        return allFilteredProvidersUnreachableLocked() &&
+            now >= unavailableSince &&
+            now - unavailableSince >= EMERGENCY_ISP_FALLBACK_GRACE_MS
+    }
 
     @Synchronized
     fun currentBackoffMs(providerId: String): Long = states[providerId]?.backoffMs ?: 0L
@@ -200,6 +215,20 @@ class DnsUpstreamSelector(
     fun resetOnNetworkChange() {
         for (state in states.values) {
             state.retryAfterMs = 0L
+        }
+        // Give a new network a fresh grace period before using its system DNS servers.
+        allFilteredUnavailableSinceMs = null
+        updateAllFilteredUnavailableSinceLocked(clockMs())
+    }
+
+    private fun allFilteredProvidersUnreachableLocked(): Boolean =
+        providers.isNotEmpty() && providers.all { states[it.id]?.health == DnsHealthState.UNREACHABLE }
+
+    private fun updateAllFilteredUnavailableSinceLocked(nowMs: Long) {
+        if (allFilteredProvidersUnreachableLocked()) {
+            if (allFilteredUnavailableSinceMs == null) allFilteredUnavailableSinceMs = nowMs
+        } else {
+            allFilteredUnavailableSinceMs = null
         }
     }
 
@@ -247,5 +276,6 @@ class DnsUpstreamSelector(
         const val DEFAULT_RECOVERY_SUCCESS_THRESHOLD = 2
         const val DEFAULT_INITIAL_BACKOFF_MS = 30_000L
         const val DEFAULT_MAX_BACKOFF_MS = 300_000L
+        const val EMERGENCY_ISP_FALLBACK_GRACE_MS = 30_000L
     }
 }

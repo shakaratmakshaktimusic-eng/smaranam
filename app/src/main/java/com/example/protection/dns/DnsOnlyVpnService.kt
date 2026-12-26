@@ -56,6 +56,7 @@ class DnsOnlyVpnService : VpnService() {
     @Volatile private var output: FileOutputStream? = null
     @Volatile private var readerThread: Thread? = null
     @Volatile private var dnsBridge: LocalDotBridgeServer? = null
+    @Volatile private var upstreamSelector: DnsUpstreamSelector? = null
     private var workers: ThreadPoolExecutor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,6 +102,7 @@ class DnsOnlyVpnService : VpnService() {
             ?: throw IllegalStateException("Android did not establish the DNS VPN")
         tunnel = established
 
+        upstreamSelector = container.dnsUpstreamSelector
         dnsBridge = LocalDotBridgeServer(
             selector = container.dnsUpstreamSelector,
             dotClient = DotClient(),
@@ -125,7 +127,6 @@ class DnsOnlyVpnService : VpnService() {
         output = FileOutputStream(established.fileDescriptor)
         active.set(true)
         _isRunning.value = true
-        _usingIspFallback.value = false
 
         val descriptor = established
         readerThread = Thread({
@@ -175,20 +176,13 @@ class DnsOnlyVpnService : VpnService() {
         val filteredResponse = bridge.processQuery(queryBytes)
         val decoded = runCatching { DnsMessageCodec.decodeMessage(filteredResponse) }.getOrNull()
         if (decoded?.isResponse == true && decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL) {
-            _usingIspFallback.value = false
             return filteredResponse
         }
 
-        // Filtered upstreams are all unavailable (or returned SERVFAIL). Keep ordinary DNS
-        // browsing alive through the physical network resolver; image-search fallback remains
-        // restricted by the Accessibility service while this flag is true.
-        val ispResponse = queryPhysicalDns(queryBytes)
-        if (ispResponse != null) {
-            _usingIspFallback.value = true
-            return ispResponse
-        }
-        _usingIspFallback.value = true
-        return filteredResponse
+        // Do not bypass filtering for a transient failure. Physical network DNS is used only
+        // after every filtered provider has remained unreachable for the complete grace period.
+        if (upstreamSelector?.isEmergencyIspFallbackReady() != true) return filteredResponse
+        return queryPhysicalDns(queryBytes) ?: filteredResponse
     }
 
     private fun queryPhysicalDns(queryBytes: ByteArray): ByteArray? {
@@ -462,7 +456,6 @@ class DnsOnlyVpnService : VpnService() {
     override fun onDestroy() {
         active.set(false)
         _isRunning.value = false
-        _usingIspFallback.value = false
         runCatching { tunnel?.close() }
         tunnel = null
         synchronized(writeLock) {
@@ -473,6 +466,7 @@ class DnsOnlyVpnService : VpnService() {
         workers = null
         readerThread = null
         dnsBridge = null
+        upstreamSelector = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -499,9 +493,6 @@ class DnsOnlyVpnService : VpnService() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
-
-        private val _usingIspFallback = MutableStateFlow(false)
-        val usingIspFallback: StateFlow<Boolean> = _usingIspFallback.asStateFlow()
 
         private val KNOWN_DNS_IPV4 = listOf(
             "8.8.8.8", "8.8.4.4",

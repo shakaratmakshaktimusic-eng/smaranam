@@ -46,25 +46,23 @@ started, and the Accessibility service does not reconcile focus schedules. YouTu
 Mode is forced off in the website-protection service path.
 
 
-## DNS endpoint maintenance and battery use
+## DNS availability and battery use
 
-Smaranam keeps DNS-provider discovery separate from DNS enforcement. A quarterly GitHub Actions
-workflow uses the Gemini API with Google Search grounding to find the latest official Family
-DNS-over-TLS hostnames. The API key is stored only as the repository Actions secret
-`GEMINI_API_KEY`; the Android app never contains the key, calls Gemini, or runs/downloads an AI model.
-The workflow discovers an available current Gemini model dynamically rather than pinning the model
-forever. It publishes a small JSON directory to the `dns-provider-directory` branch.
+Filtered DNS-over-TLS provider hostnames are built into the app. DNS enforcement does not depend
+on Gemini, OpenAI, another hosted API, or a remotely downloaded provider directory.
 
-The app checks this directory at most every 90 days, and may try an emergency refresh if every
-filtered provider fails. The app never trusts a model response directly: provider IDs and filtering
-capabilities remain app-owned, candidate hostnames must belong to the corresponding provider domain,
-the directory must cite official provider sources, and every changed endpoint must pass a real
-DNS-over-TLS query with certificate and hostname verification. The last-known-good configuration is
-kept if any check fails. Moving a provider to a completely new domain requires an app trust-policy
-review; automatically trusting an arbitrary AI-suggested domain would be unsafe.
+Smaranam checks real DNS answers over DNS-over-TLS, not just whether a server responds to a ping
+or accepts a TCP connection. Android JobScheduler performs periodic checks at most once per hour,
+with battery-aware scheduling; request-time failures also inform provider selection.
 
-Battery use is kept low by using Android JobScheduler instead of polling loops. DNS health is checked
-at most once per hour in an inexact, battery-not-low job. Filter-list downloads retain their daily or
-weekly preference and are also delayed while the battery is low. Provider-directory discovery is
-quarterly, uses exponential retry/backoff after failures, and only downloads a small JSON file to the
-phone. No Gemini inference occurs on the device.
+Smaranam tries the configured filtered providers first. The phone's physical network DNS servers
+are used silently only after every filtered provider has remained unavailable for 30 continuous
+seconds. A filtered provider recovering during that interval cancels the fallback timer. When a
+filtered provider recovers after fallback has begun, DNS requests return to filtered resolution
+automatically. The DNS VPN notification remains the standard Android active-VPN notification;
+there is no separate fallback alert or switching message.
+
+Local website rules and SafeSearch rewrites remain in the DNS path during upstream failover.
+The physical network resolver itself cannot guarantee the filtering capabilities of a filtered
+Family DNS provider. Android JobScheduler and bounded network timeouts are used instead of a
+continuous polling loop.

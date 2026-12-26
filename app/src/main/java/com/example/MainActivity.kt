@@ -128,7 +128,6 @@ private fun SmaranamSettingsRoot(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isDnsVpnActive by DnsOnlyVpnService.isRunning.collectAsStateWithLifecycle()
-    val isUsingIspFallback by DnsOnlyVpnService.usingIspFallback.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -159,7 +158,6 @@ private fun SmaranamSettingsRoot(
                     onAddAllowedWebsite = { viewModel.addAllowedWebsite(it) },
                     onRemoveAllowedWebsite = { viewModel.removeAllowedWebsite(it) },
                     isDnsVpnActive = isDnsVpnActive,
-                    isUsingIspFallback = isUsingIspFallback,
                     onStartDnsVpn = onStartDnsVpn,
                     onStopDnsVpn = onStopDnsVpn
                 )
