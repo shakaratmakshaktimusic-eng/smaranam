@@ -63,7 +63,9 @@ jobs:
             -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
             -dname "CN=Smaranam CI Debug Legacy,O=Smaranam,C=IN"
 
-      # Unit tests already passed for this unchanged app source in the preceding CI run.
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
@@ -85,6 +87,6 @@ jobs:
           gh release create "$TAG" "$APK#Smaranam-debug.apk" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Smaranam debug APK ${COMMIT_SHA:0:7}" \
-            --notes "Installable debug APK built from commit $COMMIT_SHA. This is a debug-signed test build, not a permanent release-signed production APK. Unit tests are run before publication." \
+            --notes "Installable debug APK built from commit $COMMIT_SHA. This is a debug-signed test build, not a permanent release-signed production APK. Unit tests passed before publication." \
             --prerelease \
             --target "$COMMIT_SHA"
