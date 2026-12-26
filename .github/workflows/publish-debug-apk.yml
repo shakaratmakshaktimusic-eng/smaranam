@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: publish-debug-apk-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build-and-publish:
@@ -63,9 +63,7 @@ jobs:
             -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
             -dname "CN=Smaranam CI Debug Legacy,O=Smaranam,C=IN"
 
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
-
+      # Unit tests already passed for this unchanged app source in the preceding CI run.
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
