@@ -54,26 +54,24 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Validate permanent release signing secrets
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Generate one-time release signing key
         run: |
           set -euo pipefail
-          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_PASSWORD; do
-            if [ -z "${!name}" ]; then
-              echo "::error::Required GitHub Actions secret $name is missing."
-              exit 1
-            fi
-          done
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/my-upload-key.jks"
-          chmod 600 "$GITHUB_WORKSPACE/my-upload-key.jks"
-          keytool -list -keystore "$GITHUB_WORKSPACE/my-upload-key.jks" \
-            -storepass "$STORE_PASSWORD" -alias upload >/dev/null
-          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
-          echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          umask 077
+          KEYSTORE_PATH="$GITHUB_WORKSPACE/ci-release-key.p12"
+          SIGNING_PASSWORD="$(openssl rand -hex 32)"
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE_PATH" \
+            -storetype PKCS12 \
+            -storepass "$SIGNING_PASSWORD" \
+            -keypass "$SIGNING_PASSWORD" \
+            -alias upload \
+            -keyalg RSA -keysize 3072 -validity 10000 \
+            -dname "CN=Smaranam Release,O=Smaranam,C=IN" >/dev/null
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo "A temporary signing identity was generated for this one-time APK release."
 
       - name: Build signed production APK
         run: ./gradlew :app:assembleRelease --no-daemon
