@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -42,6 +44,10 @@ fun SettingsScreen(
     onRefreshDnsStatus: () -> Unit,
     onUpdateFilterListsNow: () -> Unit,
     onSetFilterUpdateFrequency: (FilterUpdateFrequency) -> Unit,
+    isDnsVpnActive: Boolean,
+    isUsingIspFallback: Boolean,
+    onStartDnsVpn: () -> Unit,
+    onStopDnsVpn: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val g = FreedomGlass.colors
@@ -168,6 +174,72 @@ fun SettingsScreen(
                         text = "A provider connectivity test is not proof that system DNS traffic is passing through Smaranam.",
                         style = MaterialTheme.typography.bodySmall,
                         color = g.textSecondary
+                    )
+                }
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Device-wide DNS protection",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = g.textPrimary
+                )
+                GlassCard(contentPadding = PaddingValues(18.dp)) {
+                    Text(
+                        text = if (isDnsVpnActive) {
+                            if (isUsingIspFallback) "Active • ISP DNS fallback in use" else "Active • filtered DNS"
+                        } else {
+                            "Off • device DNS is not routed through Smaranam"
+                        },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = when {
+                            !isDnsVpnActive -> g.textSecondary
+                            isUsingIspFallback -> g.lockedAmber
+                            else -> g.shieldActive
+                        }
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (isUsingIspFallback) {
+                            "Filtered providers are unavailable. Smaranam is using the phone's current network DNS so ordinary browsing can continue. Accessibility keeps image-search restrictions active, but ISP DNS cannot guarantee SafeSearch or domain filtering."
+                        } else if (isDnsVpnActive) {
+                            "DNS requests routed through the tunnel are checked by local adult/OTT/piracy lists and SafeSearch rewriting, then forwarded to a healthy filtered DNS-over-TLS provider."
+                        } else {
+                            "Start the DNS tunnel to route Android DNS traffic through Smaranam. Android will ask for VPN consent before activating it."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = if (isDnsVpnActive) "Stop device-wide DNS protection" else "Enable device-wide DNS protection",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = if (isDnsVpnActive) g.lockedAmber else g.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { if (isDnsVpnActive) onStopDnsVpn() else onStartDnsVpn() }
+                            .padding(vertical = 8.dp)
+                    )
+                    Text(
+                        text = "Android displays a VPN icon and an ongoing notification while this protection is active. Smaranam does not hide either indicator.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = g.textSecondary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Open Android VPN settings",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = g.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                                }
+                            }
+                            .padding(vertical = 8.dp)
                     )
                 }
             }
