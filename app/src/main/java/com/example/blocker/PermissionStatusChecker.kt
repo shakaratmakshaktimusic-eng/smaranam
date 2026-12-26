@@ -26,17 +26,12 @@ data class GuardPermissionStatus(
     val batteryOptimizationIgnored: Boolean
 ) {
     val isCoreBlockingReady: Boolean
-        get() = accessibilityEnabled && accessibilityServiceConnected &&
-            deviceAdminEnabled && notificationListenerEnabled
+        get() = accessibilityEnabled && accessibilityServiceConnected
 
     val readinessScore: Int
-        get() = listOf(
-            accessibilityEnabled && accessibilityServiceConnected,
-            deviceAdminEnabled,
-            notificationListenerEnabled
-        ).count { it }
+        get() = if (accessibilityEnabled && accessibilityServiceConnected) 1 else 0
 
-    val totalChecks: Int = 3
+    val totalChecks: Int = 1
 }
 
 class PermissionStatusChecker(private val context: Context) {
