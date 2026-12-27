@@ -52,8 +52,10 @@ class DotHealthMonitor(
                 overrideHost = overrideHost
             )
             val decoded = exchange.decoded
+            val expectedQuestion = DnsMessageCodec.decodeMessage(queryPacket).questions
             val isValidNoError = decoded.isResponse &&
                 decoded.id == queryId &&
+                decoded.questions == expectedQuestion &&
                 decoded.rcode == DnsMessageCodec.RCODE_NOERROR &&
                 decoded.answers.isNotEmpty()
             val ipv4Answers = decoded.answers.mapNotNull { it.asIpv4String() }
