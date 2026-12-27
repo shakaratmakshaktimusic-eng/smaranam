@@ -145,12 +145,24 @@ class LocalDotBridgeServer(
                     overridePort = upstreamPort
                 )
                 val decoded = exchange.decoded
-                if (decoded.isResponse && decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL) {
+                val hasMatchingTransaction = decoded.id == query.id
+                val hasMatchingQuestion = decoded.questions == query.questions
+                val isUsableResponse = decoded.isResponse &&
+                    hasMatchingTransaction &&
+                    hasMatchingQuestion &&
+                    decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL
+                if (isUsableResponse) {
                     selector.recordSuccess(provider.id, exchange.rttMs)
                     cache.put(question, provider.id, exchange.responseBytes, decoded)
-                    return DnsMessageCodec.rewriteId(exchange.responseBytes, query.id)
+                    return exchange.responseBytes
                 }
-                selector.recordFailure(provider.id, "rcode=${decoded.rcode}")
+                val failureReason = when {
+                    !decoded.isResponse -> "not_a_dns_response"
+                    !hasMatchingTransaction -> "transaction_id_mismatch"
+                    !hasMatchingQuestion -> "question_mismatch"
+                    else -> "rcode=${decoded.rcode}"
+                }
+                selector.recordFailure(provider.id, failureReason)
             } catch (t: Throwable) {
                 selector.recordFailure(provider.id, "${t::class.java.simpleName}: ${t.message}")
             }
