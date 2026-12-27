@@ -375,4 +375,69 @@ class DnsEngineUnitTest {
             }
         }
     }
+    @Test
+    fun localDotBridgeServer_rejectsMismatchedUpstreamTransactionIdAndFailsOver() {
+        val calledProviders = mutableListOf<String>()
+        val fakeDotClient = object : DotClient() {
+            override fun sendQuery(
+                provider: DnsProviderSpec,
+                queryPacket: ByteArray,
+                overrideHost: String?,
+                overridePort: Int
+            ): DotExchangeResult {
+                calledProviders.add(provider.id)
+                val request = DnsMessageCodec.decodeMessage(queryPacket)
+                val responseId = if (provider.id == DnsProviders.CLEANBROWSING_FAMILY_ID) {
+                    (request.id + 1) and 0xFFFF
+                } else {
+                    request.id
+                }
+                val responseBytes = DnsMessageCodec.encodeMessage(
+                    DnsMessage(
+                        id = responseId,
+                        flags = 0x8180,
+                        questions = request.questions,
+                        answers = listOf(
+                            DnsResourceRecord(
+                                name = request.questions.single().name,
+                                type = DnsMessageCodec.TYPE_A,
+                                rclass = DnsMessageCodec.CLASS_IN,
+                                ttl = 60L,
+                                rdata = byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34.toByte())
+                            )
+                        )
+                    )
+                )
+                return DotExchangeResult(
+                    responseBytes,
+                    DnsMessageCodec.decodeMessage(responseBytes),
+                    25L,
+                    "mock://${provider.id}"
+                )
+            }
+        }
+        val selector = DnsUpstreamSelector(failureThreshold = 1)
+        val bridge = LocalDotBridgeServer(
+            selector = selector,
+            dotClient = fakeDotClient,
+            cache = DnsResponseCache(),
+            rewriter = DnsSafeSearchRewriter()
+        )
+        val query = DnsMessageCodec.encodeQuery(0x5151, "example.org", DnsMessageCodec.TYPE_A)
+
+        val response = DnsMessageCodec.decodeMessage(bridge.processQuery(query))
+
+        assertEquals(0x5151, response.id)
+        assertEquals(DnsMessageCodec.RCODE_NOERROR, response.rcode)
+        assertEquals("93.184.216.34", response.answers.single().asIpv4String())
+        assertEquals(
+            listOf(DnsProviders.CLEANBROWSING_FAMILY_ID, DnsProviders.ADGUARD_FAMILY_ID),
+            calledProviders
+        )
+        assertEquals(
+            DnsHealthState.UNREACHABLE,
+            selector.currentHealthSnapshot()[DnsProviders.CLEANBROWSING_FAMILY_ID]
+        )
+    }
+
 }
