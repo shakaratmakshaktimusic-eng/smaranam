@@ -398,6 +398,35 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
                         )
                     }
+
+                    GlassDivider()
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                runCatching {
+                                    context.startActivity(permissionChecker.createBatteryOptimizationIntent())
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("▰", color = g.primaryAccent, style = MaterialTheme.typography.titleLarge)
+                        Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text("Unrestricted background use", color = g.textPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Allow Smaranam to run without battery optimization so protection is less likely to be stopped in the background. This can increase battery use.",
+                                color = g.textSecondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Text(
+                            if (permissions?.batteryOptimizationIgnored == true) "Allowed" else "Allow",
+                            color = if (permissions?.batteryOptimizationIgnored == true) g.shieldActive else g.lockedAmber,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
                 }
             }
         }
