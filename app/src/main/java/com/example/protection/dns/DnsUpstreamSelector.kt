@@ -1,7 +1,5 @@
 package com.example.protection.dns
 
-import android.os.SystemClock
-
 /**
  * Stateful, thread-safe DoT upstream health, hysteresis, backoff, failover, and recovery selector.
  *
@@ -20,7 +18,7 @@ class DnsUpstreamSelector(
     private val recoverySuccessThreshold: Int = DEFAULT_RECOVERY_SUCCESS_THRESHOLD,
     private val initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS,
     private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS,
-    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     @Volatile
     var providers: List<DnsProviderSpec> = providers.toList()
