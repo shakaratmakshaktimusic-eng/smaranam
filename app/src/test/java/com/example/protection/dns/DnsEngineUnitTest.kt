@@ -440,4 +440,49 @@ class DnsEngineUnitTest {
         )
     }
 
+    @Test
+    fun dotHealthMonitor_rejectsResponseForDifferentQuestionEvenWhenIdAndRcodeAreValid() {
+        val fakeDotClient = object : DotClient() {
+            override fun sendQuery(
+                provider: DnsProviderSpec,
+                queryPacket: ByteArray,
+                overrideHost: String?,
+                overridePort: Int
+            ): DotExchangeResult {
+                val request = DnsMessageCodec.decodeMessage(queryPacket)
+                val responseBytes = DnsMessageCodec.encodeMessage(
+                    DnsMessage(
+                        id = request.id,
+                        flags = 0x8180,
+                        questions = listOf(DnsQuestion("attacker.example", DnsMessageCodec.TYPE_A)),
+                        answers = listOf(
+                            DnsResourceRecord(
+                                name = "attacker.example",
+                                type = DnsMessageCodec.TYPE_A,
+                                rclass = DnsMessageCodec.CLASS_IN,
+                                ttl = 60L,
+                                rdata = byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34.toByte())
+                            )
+                        )
+                    )
+                )
+                return DotExchangeResult(
+                    responseBytes,
+                    DnsMessageCodec.decodeMessage(responseBytes),
+                    20L,
+                    "mock://mismatched-question"
+                )
+            }
+        }
+        val monitor = DotHealthMonitor(dotClient = fakeDotClient)
+        val result = monitor.probeProvider(DnsProviders.CLEANBROWSING_FAMILY)
+
+        assertFalse("A DNS health probe must match the requested question", result.succeeded)
+        assertEquals("InvalidDnsResponse", result.errorClass)
+        assertEquals(
+            DnsHealthState.UNREACHABLE,
+            monitor.healthFlow.value[DnsProviders.CLEANBROWSING_FAMILY_ID]
+        )
+    }
+
 }
