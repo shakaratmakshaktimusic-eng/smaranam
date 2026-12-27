@@ -208,7 +208,9 @@ class DnsOnlyVpnService : VpnService() {
                 val response = responsePacket.data.copyOf(responsePacket.length)
                 val decoded = DnsMessageCodec.decodeMessage(response)
                 val request = DnsMessageCodec.decodeMessage(queryBytes)
-                if (decoded.isResponse && decoded.id == request.id &&
+                if (decoded.isResponse &&
+                    decoded.id == request.id &&
+                    decoded.questions == request.questions &&
                     decoded.rcode != DnsMessageCodec.RCODE_SERVFAIL
                 ) {
                     return response
@@ -423,7 +425,7 @@ class DnsOnlyVpnService : VpnService() {
             Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
                 .setContentTitle("Smaranam DNS protection is active")
-                .setContentText("Filtered DNS and SafeSearch are being enforced.")
+                .setContentText("DNS protection is running for this device.")
                 .setContentIntent(openIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -438,7 +440,7 @@ class DnsOnlyVpnService : VpnService() {
             Notification.Builder(this)
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
                 .setContentTitle("Smaranam DNS protection is active")
-                .setContentText("Filtered DNS and SafeSearch are being enforced.")
+                .setContentText("DNS protection is running for this device.")
                 .setContentIntent(openIntent)
                 .setOngoing(true)
                 .setPriority(Notification.PRIORITY_LOW)
